@@ -1,18 +1,33 @@
 # Linux RGB Monitor
 
-Linux RGB Monitor is a GTK4 app for Wayland that gives per-monitor Red/Green/Blue controls.
+Linux RGB Monitor is a small GTK4 app for **Wayland** that provides quick per-output color tuning (RGB channel reduction, contrast, and gamma).
 
-Phase 1 target is KDE Plasma on Wayland. It supports:
+Tested on:
+- GNOME on Wayland (Mutter fallback path)
+- KDE Plasma on Wayland (Wayland gamma and ICC fallback path)
 
-- Per-output RGB sliders.
-- Conflict warnings when gamma control is unavailable.
+This tool is meant for fast correction of poor laptop panels when you do not need full color calibration. It is similar in spirit to Intel/AMD display color controls on Windows (quick RGB/contrast/gamma adjustments), but built specifically for Linux Wayland sessions.
 
 ## Requirements
 
+- Linux Wayland session (GNOME or KDE Plasma)
 - Python 3.10+
-- GTK4 + PyGObject (`python3-gobject`, `gtk4` package names vary by distro)
-- `pywayland`
-- `dbus-next`
+- GTK4 + PyGObject (system packages)
+- Python packages: `pywayland`, `dbus-next`
+
+Install system packages first:
+
+- Debian/Ubuntu:
+  - `sudo apt install python3 python3-pip python3-gi gir1.2-gtk-4.0`
+- Fedora:
+  - `sudo dnf install python3 python3-pip python3-gobject gtk4`
+- Arch:
+  - `sudo pacman -S python python-pip python-gobject gtk4`
+
+Optional fallback tools (recommended):
+
+- KDE fallback: `kscreen-doctor` (usually from `kscreen` package)
+- GNOME fallback uses Mutter D-Bus (`SetCrtcGamma`) and does not require extra CLI tools
 
 Install Python dependencies:
 
@@ -34,16 +49,10 @@ linux-rgb-monitor
 
 ## Notes
 
-- This app uses Wayland gamma control (`zwlr_gamma_control_manager_v1`) if the compositor exposes it.
-- On GNOME systems where wlroots gamma-control is not exposed, it falls back to Mutter DisplayConfig D-Bus (`SetCrtcGamma`) for per-output RGB control.
-- On KDE systems where gamma-control is not exposed, it falls back to KScreen ICC profile application for coarse RGB adjustments.
-- If another client controls gamma for an output, that output will report a conflict and sliders may not apply.
-- Slider range is `-50..0` with integer steps only.
-- `0` means default channel value.
-- Negative values reduce that channel; there are no positive UI values.
-- Example: Red `-5` reduces Red while Green and Blue remain unchanged.
-- At neutral (`R=0`, `G=0`, `B=0`), the KDE ICC fallback backend clears the ICC profile path so the display returns to compositor baseline.
-- A safety warning is shown above sliders to discourage lowering all channels too much at once.
+- Wayland-first design: this app targets Wayland compositors.
+- Uses `zwlr_gamma_control_manager_v1` when available.
+- Falls back to Mutter `SetCrtcGamma` on GNOME and KScreen ICC profile apply on KDE when needed.
+- RGB sliders use integer values in the safe range `-50..0` (`0` = default/no RGB reduction).
 
 ## Config
 
@@ -53,5 +62,6 @@ State is stored in:
 
 ## Troubleshooting
 
+- Make sure you are running a Wayland session (not X11).
 - If no outputs are controllable, check that your compositor exposes gamma control.
 - If warnings indicate control conflict, disable other color tools and retry.
