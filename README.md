@@ -1,6 +1,6 @@
-# Linux RGB Monitor
+# Display Color
 
-Linux RGB Monitor is a small GTK4 app for **Wayland** that provides quick per-output color tuning (RGB channel reduction, contrast, and gamma).
+Display Color is a small GTK4 app for **Wayland** that provides quick per-output color tuning (RGB channel reduction, contrast, and gamma).
 
 Tested on:
 - GNOME on Wayland (Mutter fallback path)
