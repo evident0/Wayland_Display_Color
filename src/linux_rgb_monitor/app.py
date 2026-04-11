@@ -216,6 +216,7 @@ class RGBApplication(Gtk.Application):
             backend_text = {
                 "gamma": "Backend: Wayland gamma",
                 "mutter": "Backend: Mutter DisplayConfig fallback",
+                "ddc": "Backend: ddcutil DDC/CI fallback",
                 "icc": "Backend: KScreen ICC fallback",
                 "colord": "Backend: colord ICC fallback",
             }.get(output.backend, "Backend: unavailable")

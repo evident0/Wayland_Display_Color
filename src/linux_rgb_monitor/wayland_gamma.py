@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -21,11 +22,16 @@ from .protocols import ZwlrGammaControlManagerV1
 
 KSCREEN_TIMEOUT_SECONDS = 8
 COLORMGR_TIMEOUT_SECONDS = 8
+DDCUTIL_TIMEOUT_SECONDS = 8
 LUMA_WEIGHTS = (0.2126, 0.7152, 0.0722)
 MUTTER_SERVICE = "org.gnome.Mutter.DisplayConfig"
 MUTTER_PATH = "/org/gnome/Mutter/DisplayConfig"
 MUTTER_IFACE = "org.gnome.Mutter.DisplayConfig"
 DBUS_PROPS_IFACE = "org.freedesktop.DBus.Properties"
+DDC_VCP_BRIGHTNESS = 0x10
+DDC_VCP_RED_GAIN = 0x16
+DDC_VCP_GREEN_GAIN = 0x18
+DDC_VCP_BLUE_GAIN = 0x1A
 
 
 @dataclass
@@ -42,6 +48,11 @@ class WaylandGammaController:
         self._gamma_manager = None
         self._outputs: dict[int, _OutputState] = {}
         self._kscreen_outputs: dict[str, int] = {}
+        self._ddc_display_by_connector: dict[str, int] = {}
+        self._ddc_display_by_output: dict[str, int] = {}
+        self._ddc_rgb_baseline_by_output: dict[str, tuple[int, int, int]] = {}
+        self._ddc_rgb_max_by_output: dict[str, tuple[int, int, int]] = {}
+        self._ddc_brightness_max_by_output: dict[str, int] = {}
         self._colord_devices_by_connector: dict[str, str] = {}
         self._colord_device_by_output: dict[str, str] = {}
         self._colord_baseline_profile_by_output: dict[str, str] = {}
@@ -69,6 +80,11 @@ class WaylandGammaController:
         prefer_gnome_fallback = "gnome" in desktop_hint
 
         self._kscreen_outputs = {}
+        self._ddc_display_by_connector = {}
+        self._ddc_display_by_output = {}
+        self._ddc_rgb_baseline_by_output = {}
+        self._ddc_rgb_max_by_output = {}
+        self._ddc_brightness_max_by_output = {}
         self._colord_devices_by_connector = {}
         self._colord_device_by_output = {}
         self._colord_baseline_profile_by_output = {}
@@ -79,6 +95,7 @@ class WaylandGammaController:
         self._mutter_backlight_serial = None
 
         if prefer_kde_fallback:
+            self._ddc_display_by_connector = self._load_ddc_output_map()
             self._kscreen_outputs = self._load_kscreen_output_map()
         elif prefer_gnome_fallback:
             self._load_mutter_output_map()
@@ -103,6 +120,7 @@ class WaylandGammaController:
                 mutter_fallback_count = 0
                 colord_fallback_count = 0
                 kde_fallback_count = 0
+                ddc_fallback_count = 0
 
                 if prefer_gnome_fallback:
                     if not self._mutter_crtc_by_output:
@@ -120,13 +138,15 @@ class WaylandGammaController:
                         if self._kscreen_outputs:
                             kde_fallback_count = self._enable_icc_fallback_for_outputs()
                 elif prefer_kde_fallback:
-                    if self._kscreen_outputs:
+                    if self._ddc_display_by_connector:
+                        ddc_fallback_count = self._enable_ddc_fallback_for_outputs()
+                    if ddc_fallback_count == 0 and self._kscreen_outputs:
                         kde_fallback_count = self._enable_icc_fallback_for_outputs()
-                    if kde_fallback_count == 0:
+                    if ddc_fallback_count == 0 and kde_fallback_count == 0:
                         self._load_mutter_output_map()
                         if self._mutter_crtc_by_output:
                             mutter_fallback_count = self._enable_mutter_fallback_for_outputs()
-                    if kde_fallback_count == 0 and mutter_fallback_count == 0:
+                    if ddc_fallback_count == 0 and kde_fallback_count == 0 and mutter_fallback_count == 0:
                         if not self._colord_devices_by_connector:
                             self._colord_devices_by_connector = self._load_colord_output_map()
                         if self._colord_devices_by_connector:
@@ -138,6 +158,11 @@ class WaylandGammaController:
                     if mutter_fallback_count == 0 and self._kscreen_outputs:
                         kde_fallback_count = self._enable_icc_fallback_for_outputs()
                     if mutter_fallback_count == 0 and kde_fallback_count == 0:
+                        if not self._ddc_display_by_connector:
+                            self._ddc_display_by_connector = self._load_ddc_output_map()
+                        if self._ddc_display_by_connector:
+                            ddc_fallback_count = self._enable_ddc_fallback_for_outputs()
+                    if mutter_fallback_count == 0 and kde_fallback_count == 0 and ddc_fallback_count == 0:
                         if not self._colord_devices_by_connector:
                             self._colord_devices_by_connector = self._load_colord_output_map()
                         if self._colord_devices_by_connector:
@@ -153,6 +178,11 @@ class WaylandGammaController:
                         "Gamma protocol unavailable; using KScreen ICC fallback backend "
                         "(coarse profile-based RGB control)."
                     )
+                elif ddc_fallback_count > 0:
+                    self.error_message = (
+                        "Gamma protocol unavailable; using ddcutil DDC/CI fallback backend "
+                        "(hardware monitor RGB gain control)."
+                    )
                 elif colord_fallback_count > 0:
                     self.error_message = (
                         "Gamma protocol unavailable; using colord ICC fallback backend "
@@ -161,7 +191,7 @@ class WaylandGammaController:
                 else:
                     self.error_message = (
                         "Compositor does not expose zwlr_gamma_control_manager_v1 and no fallback backend "
-                        "could be enabled (KScreen or colord unavailable)."
+                        "could be enabled (ddcutil, KScreen, and colord unavailable)."
                     )
                     for state in self._outputs.values():
                         state.info.supported = False
@@ -293,6 +323,8 @@ class WaylandGammaController:
             return self._apply_via_icc(state, values)
         if state.info.backend == "mutter":
             return self._apply_via_mutter(state, values)
+        if state.info.backend == "ddc":
+            return self._apply_via_ddc(state, values)
         if state.info.backend == "colord":
             return self._apply_via_colord(state, values)
 
@@ -351,6 +383,8 @@ class WaylandGammaController:
             return self._clear_icc_profile(state)
         if state.info.backend == "mutter":
             return self._reset_mutter_gamma(state)
+        if state.info.backend == "ddc":
+            return self._reset_ddc_values(state)
         if state.info.backend == "colord":
             return self._clear_colord_profile(state)
         return self.apply(output_name, RGBValues())
@@ -546,6 +580,70 @@ class WaylandGammaController:
             return {}
 
     @staticmethod
+    def _parse_ddcutil_detect_connectors(raw_output: str) -> dict[str, int]:
+        mapping: dict[str, int] = {}
+        current_display: int | None = None
+
+        for line in raw_output.splitlines():
+            stripped = line.strip()
+            display_match = re.match(r"Display\s+(\d+)", stripped)
+            if display_match:
+                current_display = int(display_match.group(1))
+                continue
+
+            if current_display is None:
+                continue
+
+            if "/sys/bus/i2c/devices/" in stripped and "/name:" in stripped:
+                connector_hint = stripped.split(":", 1)[1].strip()
+                connector_match = re.search(r"card\d+-(.+)", connector_hint)
+                if connector_match:
+                    connector_name = connector_match.group(1).strip()
+                    if connector_name:
+                        mapping[connector_name] = current_display
+
+        return mapping
+
+    @staticmethod
+    def _parse_ddcutil_getvcp_brief(raw_output: str) -> dict[int, tuple[int, int]]:
+        values: dict[int, tuple[int, int]] = {}
+        for line in raw_output.splitlines():
+            match = re.match(r"^VCP\s+([0-9A-Fa-f]{2})\s+C\s+(\d+)\s+(\d+)$", line.strip())
+            if not match:
+                continue
+            code = int(match.group(1), 16)
+            current = int(match.group(2))
+            maximum = int(match.group(3))
+            values[code] = (current, maximum)
+        return values
+
+    def _load_ddc_output_map(self) -> dict[str, int]:
+        try:
+            result = self._run_ddcutil(["detect", "--verbose"])
+            return self._parse_ddcutil_detect_connectors(result.stdout)
+        except FileNotFoundError:
+            return {}
+        except subprocess.CalledProcessError:
+            return {}
+        except subprocess.TimeoutExpired:
+            return {}
+        except Exception:
+            return {}
+
+    def _ddc_get_vcp_values(self, display_id: int, feature_codes: list[int]) -> dict[int, tuple[int, int]]:
+        command = ["--display", str(display_id), "getvcp"]
+        command.extend([f"{feature_code:02x}" for feature_code in feature_codes])
+        command.append("--brief")
+        result = self._run_ddcutil(command)
+        return self._parse_ddcutil_getvcp_brief(result.stdout)
+
+    def _ddc_set_vcp_values(self, display_id: int, values: list[tuple[int, int]]) -> None:
+        command = ["--display", str(display_id), "setvcp"]
+        for feature_code, value in values:
+            command.extend([f"{feature_code:02x}", str(int(value))])
+        self._run_ddcutil(command)
+
+    @staticmethod
     def _parse_colormgr_blocks(raw_output: str) -> list[dict[str, object]]:
         blocks: list[dict[str, object]] = []
         current: dict[str, object] = {}
@@ -615,6 +713,89 @@ class WaylandGammaController:
                 state.info.supported = False
                 if not state.info.conflict:
                     state.info.conflict = "No KScreen output mapping for fallback backend"
+        return enabled
+
+    def _enable_ddc_fallback_for_outputs(self) -> int:
+        enabled = 0
+        unique_display_ids = sorted(set(self._ddc_display_by_connector.values()))
+
+        for state in self._outputs.values():
+            output_name = state.info.name
+            display_id = self._ddc_display_by_connector.get(output_name)
+            if display_id is None and len(self._outputs) == 1 and len(unique_display_ids) == 1:
+                display_id = unique_display_ids[0]
+
+            if display_id is None:
+                state.info.backend = "none"
+                state.info.supported = False
+                if not state.info.conflict:
+                    state.info.conflict = "No ddcutil connector mapping for fallback backend"
+                continue
+
+            try:
+                feature_values = self._ddc_get_vcp_values(
+                    display_id,
+                    [DDC_VCP_RED_GAIN, DDC_VCP_GREEN_GAIN, DDC_VCP_BLUE_GAIN, DDC_VCP_BRIGHTNESS],
+                )
+            except FileNotFoundError:
+                state.info.backend = "none"
+                state.info.supported = False
+                state.info.conflict = "ddcutil command not found"
+                continue
+            except subprocess.CalledProcessError as exc:
+                state.info.backend = "none"
+                state.info.supported = False
+                stderr = (exc.stderr or "").strip()
+                state.info.conflict = stderr or "Failed to read ddcutil VCP values"
+                continue
+            except Exception as exc:
+                state.info.backend = "none"
+                state.info.supported = False
+                state.info.conflict = f"Failed to query ddcutil backend: {exc}"
+                continue
+
+            if DDC_VCP_RED_GAIN not in feature_values:
+                state.info.backend = "none"
+                state.info.supported = False
+                state.info.conflict = "Monitor does not expose DDC red gain control (VCP 0x16)"
+                continue
+            if DDC_VCP_GREEN_GAIN not in feature_values:
+                state.info.backend = "none"
+                state.info.supported = False
+                state.info.conflict = "Monitor does not expose DDC green gain control (VCP 0x18)"
+                continue
+            if DDC_VCP_BLUE_GAIN not in feature_values:
+                state.info.backend = "none"
+                state.info.supported = False
+                state.info.conflict = "Monitor does not expose DDC blue gain control (VCP 0x1A)"
+                continue
+
+            red_current, red_max = feature_values[DDC_VCP_RED_GAIN]
+            green_current, green_max = feature_values[DDC_VCP_GREEN_GAIN]
+            blue_current, blue_max = feature_values[DDC_VCP_BLUE_GAIN]
+            if red_max <= 0 or green_max <= 0 or blue_max <= 0:
+                state.info.backend = "none"
+                state.info.supported = False
+                state.info.conflict = "Monitor DDC gain feature range is invalid"
+                continue
+
+            self._ddc_display_by_output[output_name] = display_id
+            self._ddc_rgb_baseline_by_output[output_name] = (red_current, green_current, blue_current)
+            self._ddc_rgb_max_by_output[output_name] = (red_max, green_max, blue_max)
+
+            brightness_value = feature_values.get(DDC_VCP_BRIGHTNESS)
+            if brightness_value is not None:
+                brightness_current, brightness_max = brightness_value
+                if brightness_max > 0:
+                    self._ddc_brightness_max_by_output[output_name] = brightness_max
+                    reported = int(round((brightness_current / float(brightness_max)) * 100.0))
+                    self._reported_brightness_by_output[output_name] = max(0, min(100, reported))
+
+            state.info.backend = "ddc"
+            state.info.supported = True
+            state.info.conflict = ""
+            enabled += 1
+
         return enabled
 
     def _enable_mutter_fallback_for_outputs(self) -> int:
@@ -727,8 +908,78 @@ class WaylandGammaController:
         except Exception as exc:
             return False, f"Failed to apply Mutter gamma fallback: {exc}"
 
+    def _apply_via_ddc(self, state: _OutputState, values: RGBValues) -> tuple[bool, str]:
+        output_name = state.info.name
+        display_id = self._ddc_display_by_output.get(output_name)
+        baseline = self._ddc_rgb_baseline_by_output.get(output_name)
+        maxima = self._ddc_rgb_max_by_output.get(output_name)
+        if display_id is None or baseline is None or maxima is None:
+            return False, "ddcutil mapping unavailable for output"
+
+        values = values.clamp()
+        red_target = max(0, min(maxima[0], int(round(baseline[0] * values.red))))
+        green_target = max(0, min(maxima[1], int(round(baseline[1] * values.green))))
+        blue_target = max(0, min(maxima[2], int(round(baseline[2] * values.blue))))
+
+        try:
+            self._ddc_set_vcp_values(
+                display_id,
+                [
+                    (DDC_VCP_RED_GAIN, red_target),
+                    (DDC_VCP_GREEN_GAIN, green_target),
+                    (DDC_VCP_BLUE_GAIN, blue_target),
+                ],
+            )
+            verified = self._ddc_get_vcp_values(
+                display_id,
+                [DDC_VCP_RED_GAIN, DDC_VCP_GREEN_GAIN, DDC_VCP_BLUE_GAIN],
+            )
+            red_current = verified.get(DDC_VCP_RED_GAIN, (None, None))[0]
+            green_current = verified.get(DDC_VCP_GREEN_GAIN, (None, None))[0]
+            blue_current = verified.get(DDC_VCP_BLUE_GAIN, (None, None))[0]
+            if red_current is None or green_current is None or blue_current is None:
+                return False, "Verification failed after ddcutil apply: RGB gain values unavailable"
+            if abs(red_current - red_target) > 1:
+                return False, f"Verification failed after ddcutil apply: red {red_current} != {red_target}"
+            if abs(green_current - green_target) > 1:
+                return False, f"Verification failed after ddcutil apply: green {green_current} != {green_target}"
+            if abs(blue_current - blue_target) > 1:
+                return False, f"Verification failed after ddcutil apply: blue {blue_current} != {blue_target}"
+            return True, ""
+        except FileNotFoundError:
+            return False, "ddcutil not found for KDE fallback backend"
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or "").strip()
+            return False, stderr or "Failed to set monitor gains through ddcutil"
+        except Exception as exc:
+            return False, f"Failed to apply ddcutil fallback: {exc}"
+
     def _reset_mutter_gamma(self, state: _OutputState) -> tuple[bool, str]:
         return self._apply_via_mutter(state, RGBValues())
+
+    def _reset_ddc_values(self, state: _OutputState) -> tuple[bool, str]:
+        output_name = state.info.name
+        display_id = self._ddc_display_by_output.get(output_name)
+        baseline = self._ddc_rgb_baseline_by_output.get(output_name)
+        if display_id is None or baseline is None:
+            return False, "ddcutil mapping unavailable for output"
+        try:
+            self._ddc_set_vcp_values(
+                display_id,
+                [
+                    (DDC_VCP_RED_GAIN, baseline[0]),
+                    (DDC_VCP_GREEN_GAIN, baseline[1]),
+                    (DDC_VCP_BLUE_GAIN, baseline[2]),
+                ],
+            )
+            return True, ""
+        except FileNotFoundError:
+            return False, "ddcutil not found for KDE fallback backend"
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or "").strip()
+            return False, stderr or "Failed to reset monitor gains through ddcutil"
+        except Exception as exc:
+            return False, f"Failed to reset ddcutil fallback: {exc}"
 
     def _apply_via_colord(self, state: _OutputState, values: RGBValues) -> tuple[bool, str]:
         device_path = self._colord_device_by_output.get(state.info.name, "")
@@ -827,6 +1078,15 @@ class WaylandGammaController:
             capture_output=True,
             text=True,
             timeout=COLORMGR_TIMEOUT_SECONDS,
+        )
+
+    def _run_ddcutil(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["ddcutil", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=DDCUTIL_TIMEOUT_SECONDS,
         )
 
     def _ensure_colord_profile_for_path(self, profile_path: str) -> tuple[str, str]:
@@ -987,6 +1247,41 @@ class WaylandGammaController:
             except Exception as exc:
                 return False, f"Failed to set brightness through Mutter DisplayConfig: {exc}"
 
+        if state.info.backend == "ddc":
+            display_id = self._ddc_display_by_output.get(output_name)
+            brightness_max = self._ddc_brightness_max_by_output.get(output_name)
+            if display_id is None:
+                return False, "ddcutil brightness control unavailable for output"
+            if brightness_max is None or brightness_max <= 0:
+                self._reported_brightness_by_output[output_name] = brightness
+                return True, ""
+
+            target = int(round((brightness / 100.0) * float(brightness_max)))
+            target = max(0, min(brightness_max, target))
+            try:
+                self._ddc_set_vcp_values(display_id, [(DDC_VCP_BRIGHTNESS, target)])
+                verify = self._ddc_get_vcp_values(display_id, [DDC_VCP_BRIGHTNESS]).get(DDC_VCP_BRIGHTNESS)
+                if verify is None:
+                    self._reported_brightness_by_output[output_name] = brightness
+                    return True, ""
+                current_value, current_max = verify
+                if current_max > 0:
+                    reported = int(round((current_value / float(current_max)) * 100.0))
+                else:
+                    reported = brightness
+                reported = max(0, min(100, reported))
+                self._reported_brightness_by_output[output_name] = reported
+                if abs(reported - brightness) <= 2:
+                    return True, ""
+                return False, f"Brightness verification failed: expected {brightness} but got {reported}"
+            except FileNotFoundError:
+                return False, "ddcutil not found for brightness control"
+            except subprocess.CalledProcessError as exc:
+                stderr = (exc.stderr or "").strip()
+                return False, stderr or "Failed to set brightness through ddcutil"
+            except Exception as exc:
+                return False, f"Failed to set brightness through ddcutil: {exc}"
+
         if state.info.backend == "colord":
             self._reported_brightness_by_output[output_name] = brightness
             return True, ""
@@ -1069,7 +1364,7 @@ class WaylandGammaController:
         def xyz_tag(x: float, y: float, z: float) -> bytes:
             return b"XYZ " + (b"\x00" * 4) + struct.pack(">iii", s15f16(x), s15f16(y), s15f16(z))
 
-        def curve_tag(channel_scale: float) -> bytes:
+        def curve_tag(gamma: float = 2.2) -> bytes:
             count = 256
             data = bytearray()
             data.extend(b"curv")
@@ -1077,9 +1372,26 @@ class WaylandGammaController:
             data.extend(u32(count))
             for index in range(count):
                 base = index / 255.0
-                shaped = min(1.0, base * channel_scale)
+                shaped = max(0.0, min(1.0, base ** gamma))
                 value = int(round(max(0.0, min(1.0, shaped)) * 65535.0))
                 data.extend(u16(value))
+            return bytes(data)
+
+        def vcgt_tag(scales: tuple[float, float, float]) -> bytes:
+            count = 256
+            data = bytearray()
+            data.extend(b"vcgt")
+            data.extend(b"\x00" * 4)
+            data.extend(u32(0))
+            data.extend(u16(3))
+            data.extend(u16(count))
+            data.extend(u16(2))
+            for channel_scale in scales:
+                for index in range(count):
+                    base = index / 255.0
+                    shaped = min(1.0, base * channel_scale)
+                    value = int(round(max(0.0, min(1.0, shaped)) * 65535.0))
+                    data.extend(u16(value))
             return bytes(data)
 
         tags: dict[bytes, bytes] = {
@@ -1087,12 +1399,13 @@ class WaylandGammaController:
             b"gXYZ": xyz_tag(0.3851, 0.7169, 0.0971),
             b"bXYZ": xyz_tag(0.1431, 0.0606, 0.7141),
             b"wtpt": xyz_tag(0.9642, 1.0, 0.8249),
-            b"rTRC": curve_tag(red_scale),
-            b"gTRC": curve_tag(green_scale),
-            b"bTRC": curve_tag(blue_scale),
+            b"rTRC": curve_tag(),
+            b"gTRC": curve_tag(),
+            b"bTRC": curve_tag(),
+            b"vcgt": vcgt_tag((red_scale, green_scale, blue_scale)),
         }
 
-        order = [b"rXYZ", b"gXYZ", b"bXYZ", b"wtpt", b"rTRC", b"gTRC", b"bTRC"]
+        order = [b"rXYZ", b"gXYZ", b"bXYZ", b"wtpt", b"rTRC", b"gTRC", b"bTRC", b"vcgt"]
         tag_count = len(order)
 
         header = bytearray(128)

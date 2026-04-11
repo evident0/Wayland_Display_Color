@@ -11,6 +11,12 @@
 - Desktop integration: KDE StatusNotifierItem over D-Bus.
 - Persistence: JSON config in `~/.config/linux-rgb-monitor/config.json`.
 
+## WORKING BACKENDS
+- `mutter` backend is confirmed working for GNOME fallback paths and should be treated as stable.
+- Use extra caution when touching backend selection or gamma-apply logic so Mutter behavior does not regress.
+- `ddc` backend (`ddcutil` / DDC/CI VCP gain control) is preferred on KDE fallback paths when monitor support is available.
+- `icc` backend remains less reliable/compositor-dependent and should not be treated as the primary validated path.
+
 ## Key Modules
 - `src/linux_rgb_monitor/app.py`: GTK application and UI logic.
 - `src/linux_rgb_monitor/wayland_gamma.py`: output discovery and gamma ramp apply.
@@ -43,6 +49,7 @@
 - Current external paths used by this project:
   - `~/.config/linux-rgb-monitor/config.json`: persisted app state and presets.
   - `~/.config/linux-rgb-monitor/icc/*.icc`: generated ICC profiles for KDE fallback backend.
+  - `/dev/i2c-*` and `/sys/bus/i2c/devices/*/name`: read by `ddcutil` when probing/applying DDC/CI fallback.
   - `~/.config/autostart/linux-rgb-monitor.desktop`: optional autostart entry.
   - `/tmp/linux-rgb-monitor.log`: optional runtime log when started with nohup for testing.
 - If new external paths are introduced, update this section in the same change.
