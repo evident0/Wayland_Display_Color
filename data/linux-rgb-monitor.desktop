@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Linux RGB Monitor
+Comment=Per-monitor RGB control for Wayland
+Exec=linux-rgb-monitor
+Terminal=false
+Categories=Settings;Utility;
+Keywords=rgb;gamma;display;monitor;wayland;
