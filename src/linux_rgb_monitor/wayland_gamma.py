@@ -871,16 +871,7 @@ class WaylandGammaController:
         red = max(0.0, min(1.0, float(desired_scales[0])))
         green = max(0.0, min(1.0, float(desired_scales[1])))
         blue = max(0.0, min(1.0, float(desired_scales[2])))
-
-        luma = (LUMA_WEIGHTS[0] * red) + (LUMA_WEIGHTS[1] * green) + (LUMA_WEIGHTS[2] * blue)
-        if luma <= 0.0001:
-            return (red, green, blue)
-
-        compensation = 1.0 / luma
-        compensated_red = min(1.0, red * compensation)
-        compensated_green = min(1.0, green * compensation)
-        compensated_blue = min(1.0, blue * compensation)
-        return (compensated_red, compensated_green, compensated_blue)
+        return (red, green, blue)
 
     def get_debug_snapshot(self, output_name: str, values: RGBValues) -> dict[str, str]:
         state = self._find_output(output_name)
@@ -923,7 +914,7 @@ class WaylandGammaController:
             "color_spread": f"{spread * 100.0:.1f}%",
             "requested_brightness": f"{requested_brightness}%",
             "reported_brightness": f"{reported_brightness}%",
-            "tone_curve": "identity",
+            "tone_curve": "vcgt linear channel attenuation",
             "contrast_model": "unity (no extra contrast curve)",
             "black_point": "0.0% lift",
             "neutral": str(neutral),

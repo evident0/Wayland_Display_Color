@@ -22,9 +22,6 @@ UI_MIN = -100.0
 UI_MAX = 0.0
 UI_STEP = 1.0
 CHANNEL_REDUCTION_MAX = 1.0
-BRIGHTNESS_MIN = 0.0
-BRIGHTNESS_MAX = 100.0
-BRIGHTNESS_STEP = 1.0
 
 
 class RGBApplication(Gtk.Application):
@@ -34,7 +31,6 @@ class RGBApplication(Gtk.Application):
         self.banner_label: Gtk.Label | None = None
         self.output_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.output_rows: dict[str, dict[str, dict[str, object]]] = {}
-        self.output_brightness_widgets: dict[str, dict[str, object]] = {}
         self.output_debug_labels: dict[str, Gtk.Label] = {}
 
         self.config = ConfigStore()
@@ -189,7 +185,6 @@ class RGBApplication(Gtk.Application):
     def _rebuild_outputs_ui(self) -> None:
         self._clear_box(self.output_list)
         self.output_rows.clear()
-        self.output_brightness_widgets.clear()
         self.output_debug_labels.clear()
 
         outputs = self.gamma.list_outputs()
@@ -216,7 +211,9 @@ class RGBApplication(Gtk.Application):
             backend_text = {
                 "gamma": "Backend: Wayland gamma",
                 "mutter": "Backend: Mutter DisplayConfig fallback",
+                "ddc": "Backend: ddcutil DDC/CI fallback",
                 "icc": "Backend: KScreen ICC fallback",
+                "colord": "Backend: colord ICC fallback",
             }.get(output.backend, "Backend: unavailable")
             frame_box.append(Gtk.Label(label=backend_text, xalign=0))
 
@@ -224,34 +221,6 @@ class RGBApplication(Gtk.Application):
                 warning = Gtk.Label(label=f"Warning: {output.conflict}", xalign=0)
                 warning.add_css_class("error")
                 frame_box.append(warning)
-
-            brightness_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            brightness_row.append(Gtk.Label(label="Brightness", xalign=0))
-            brightness_value = float(self.config.get_output_brightness(output_key))
-            brightness_adj = Gtk.Adjustment(
-                value=brightness_value,
-                lower=BRIGHTNESS_MIN,
-                upper=BRIGHTNESS_MAX,
-                step_increment=BRIGHTNESS_STEP,
-            )
-            brightness_spin = Gtk.SpinButton(adjustment=brightness_adj, climb_rate=1.0, digits=0)
-            brightness_spin.set_numeric(True)
-            brightness_spin.set_width_chars(7)
-            brightness_spin.connect("value-changed", self._on_brightness_spin_changed, output_key)
-            brightness_row.append(brightness_spin)
-
-            brightness_scale = Gtk.Scale.new_with_range(
-                Gtk.Orientation.HORIZONTAL,
-                BRIGHTNESS_MIN,
-                BRIGHTNESS_MAX,
-                BRIGHTNESS_STEP,
-            )
-            brightness_scale.set_hexpand(True)
-            brightness_scale.set_digits(0)
-            brightness_scale.set_value(brightness_value)
-            brightness_scale.connect("value-changed", self._on_brightness_scale_changed, output_key)
-            brightness_row.append(brightness_scale)
-            frame_box.append(brightness_row)
 
             sliders: dict[str, dict[str, object]] = {}
             for channel, value in (("Red", saved.red), ("Green", saved.green), ("Blue", saved.blue)):
@@ -287,7 +256,8 @@ class RGBApplication(Gtk.Application):
             button_row.append(reset_btn)
             frame_box.append(button_row)
 
-            debug_frame = Gtk.Frame(label="Debug")
+            debug_frame = Gtk.Expander(label="Debug")
+            debug_frame.set_expanded(False)
             debug_label = Gtk.Label(xalign=0)
             debug_label.set_wrap(True)
             debug_label.set_selectable(True)
@@ -298,13 +268,7 @@ class RGBApplication(Gtk.Application):
             frame.set_child(frame_box)
             self.output_list.append(frame)
             self.output_rows[output_key] = sliders
-            self.output_brightness_widgets[output_key] = {"scale": brightness_scale, "spin": brightness_spin}
             self.output_debug_labels[output_key] = debug_label
-
-            if self.config.get_enabled():
-                ok, message = self.gamma.set_brightness(output_key, int(brightness_value))
-                if not ok and message and self.banner_label is not None:
-                    self.banner_label.set_label(message)
             self._update_output_debug(output_key)
 
         self._update_banner()
@@ -320,16 +284,6 @@ class RGBApplication(Gtk.Application):
     def _all_values(self) -> dict[str, RGBValues]:
         return {key: self._collect_values(key) for key in self.output_rows}
 
-    def _collect_brightness(self, output_key: str) -> int:
-        row = self.output_brightness_widgets.get(output_key)
-        if row is None:
-            return 100
-        spin: Gtk.SpinButton = row["spin"]  # type: ignore[assignment]
-        return max(0, min(100, int(round(spin.get_value()))))
-
-    def _all_brightness(self) -> dict[str, int]:
-        return {key: self._collect_brightness(key) for key in self.output_brightness_widgets}
-
     def _schedule_apply_all(self) -> None:
         if self._debounce_id != 0:
             GLib.source_remove(self._debounce_id)
@@ -343,15 +297,13 @@ class RGBApplication(Gtk.Application):
     def _debounced_apply(self) -> bool:
         self._debounce_id = 0
         all_values = self._all_values()
-        all_brightness = self._all_brightness()
         for output_key, values in all_values.items():
             self.config.set_output_values(output_key, values)
-            self.config.set_output_brightness(output_key, all_brightness.get(output_key, 100))
 
         if not self.config.get_enabled():
             return False
 
-        errors = self.gamma.apply_all_state(all_values, all_brightness)
+        errors = self.gamma.apply_all(all_values)
         for output_key in self.output_rows:
             self._update_output_debug(output_key)
 
@@ -385,36 +337,6 @@ class RGBApplication(Gtk.Application):
         self._schedule_apply_all()
         self._update_output_debug(output_key)
 
-    def _on_brightness_scale_changed(self, scale: Gtk.Scale, output_key: str) -> None:
-        if self._syncing_controls:
-            return
-        row = self.output_brightness_widgets.get(output_key)
-        if row is None:
-            return
-        spin: Gtk.SpinButton = row["spin"]  # type: ignore[assignment]
-        value = max(BRIGHTNESS_MIN, min(BRIGHTNESS_MAX, round(scale.get_value())))
-        if abs(spin.get_value() - value) > 0.001:
-            self._syncing_controls = True
-            spin.set_value(value)
-            self._syncing_controls = False
-        self._schedule_apply_all()
-        self._update_output_debug(output_key)
-
-    def _on_brightness_spin_changed(self, spin: Gtk.SpinButton, output_key: str) -> None:
-        if self._syncing_controls:
-            return
-        row = self.output_brightness_widgets.get(output_key)
-        if row is None:
-            return
-        scale: Gtk.Scale = row["scale"]  # type: ignore[assignment]
-        value = max(BRIGHTNESS_MIN, min(BRIGHTNESS_MAX, round(spin.get_value())))
-        if abs(scale.get_value() - value) > 0.001:
-            self._syncing_controls = True
-            scale.set_value(value)
-            self._syncing_controls = False
-        self._schedule_apply_all()
-        self._update_output_debug(output_key)
-
     def _set_output_ui_values(self, output_key: str, values: RGBValues) -> None:
         row = self.output_rows.get(output_key)
         if row is None:
@@ -427,21 +349,6 @@ class RGBApplication(Gtk.Application):
                 spin: Gtk.SpinButton = row[channel]["spin"]  # type: ignore[assignment]
                 scale.set_value(ui_value)
                 spin.set_value(ui_value)
-        finally:
-            self._syncing_controls = False
-        self._update_output_debug(output_key)
-
-    def _set_output_brightness_ui(self, output_key: str, brightness: int) -> None:
-        row = self.output_brightness_widgets.get(output_key)
-        if row is None:
-            return
-        brightness = max(0, min(100, int(round(brightness))))
-        self._syncing_controls = True
-        try:
-            scale: Gtk.Scale = row["scale"]  # type: ignore[assignment]
-            spin: Gtk.SpinButton = row["spin"]  # type: ignore[assignment]
-            scale.set_value(float(brightness))
-            spin.set_value(float(brightness))
         finally:
             self._syncing_controls = False
         self._update_output_debug(output_key)
@@ -485,19 +392,16 @@ class RGBApplication(Gtk.Application):
 
     def _on_apply_single_clicked(self, _button: Gtk.Button, output_key: str) -> None:
         values = self._collect_values(output_key)
-        brightness = self._collect_brightness(output_key)
-        ok, message = self.gamma.apply_state(output_key, values, brightness)
+        ok, message = self.gamma.apply(output_key, values)
         if not ok and message and self.banner_label is not None:
             self.banner_label.set_label(message)
         self.config.set_output_values(output_key, values)
-        self.config.set_output_brightness(output_key, brightness)
         self._update_output_debug(output_key)
         self._update_banner()
 
     def _on_reset_single_clicked(self, _button: Gtk.Button, output_key: str) -> None:
         self._cancel_debounce()
         self._set_output_ui_values(output_key, RGBValues())
-        self._set_output_brightness_ui(output_key, 100)
         ok, message = self.gamma.reset_output(output_key)
         if not ok and message and self.banner_label is not None:
             self.banner_label.set_label(message)
@@ -505,7 +409,6 @@ class RGBApplication(Gtk.Application):
             self.config.set_output_values(output_key, RGBValues())
         else:
             self.config.set_output_values(output_key, RGBValues(red=1.0, green=1.0, blue=1.0))
-        self.config.set_output_brightness(output_key, 100)
         self._update_output_debug(output_key)
         self._update_banner()
 
@@ -514,11 +417,9 @@ class RGBApplication(Gtk.Application):
             self._update_banner()
             return
         all_values = self._all_values()
-        all_brightness = self._all_brightness()
-        errors = self.gamma.apply_all_state(all_values, all_brightness)
+        errors = self.gamma.apply_all(all_values)
         for output_key, values in all_values.items():
             self.config.set_output_values(output_key, values)
-            self.config.set_output_brightness(output_key, all_brightness.get(output_key, 100))
         for output_key in self.output_rows:
             self._update_output_debug(output_key)
         if errors and self.banner_label is not None:
@@ -529,14 +430,12 @@ class RGBApplication(Gtk.Application):
         self._cancel_debounce()
         for output_key in self.output_rows:
             self._set_output_ui_values(output_key, RGBValues())
-            self._set_output_brightness_ui(output_key, 100)
         errors = self.gamma.reset_all()
         for output_key in self.output_rows:
             if self.gamma.backend_requires_neutral_profile(output_key):
                 self.config.set_output_values(output_key, RGBValues())
             else:
                 self.config.set_output_values(output_key, RGBValues(red=1.0, green=1.0, blue=1.0))
-            self.config.set_output_brightness(output_key, 100)
             self._update_output_debug(output_key)
         if errors and self.banner_label is not None:
             self.banner_label.set_label(" | ".join(errors))
@@ -557,7 +456,7 @@ class RGBApplication(Gtk.Application):
         if not enabled:
             self.gamma.reset_all()
         else:
-            self.gamma.apply_all_state(self._all_values(), self._all_brightness())
+            self.gamma.apply_all(self._all_values())
         for output_key in self.output_rows:
             self._update_output_debug(output_key)
         self._update_banner()
@@ -611,17 +510,14 @@ class RGBApplication(Gtk.Application):
         if not name:
             return
         values = self.config.load_preset(name)
-        brightness_values = self.config.load_preset_brightness(name)
         for output_key, rgb in values.items():
             if output_key not in self.output_rows:
                 continue
             self._set_output_ui_values(output_key, rgb)
             self.config.set_output_values(output_key, rgb)
-            self._set_output_brightness_ui(output_key, brightness_values.get(output_key, 100))
-            self.config.set_output_brightness(output_key, brightness_values.get(output_key, 100))
 
         if self.config.get_enabled():
-            self.gamma.apply_all_state(self._all_values(), self._all_brightness())
+            self.gamma.apply_all(self._all_values())
         for output_key in self.output_rows:
             self._update_output_debug(output_key)
         self._update_banner()
@@ -642,7 +538,7 @@ class RGBApplication(Gtk.Application):
         self.config.set_enabled(enabled)
         self.status_notifier.set_active(enabled)
         if enabled:
-            self.gamma.apply_all_state(self._all_values(), self._all_brightness())
+            self.gamma.apply_all(self._all_values())
         else:
             self.gamma.reset_all()
         for output_key in self.output_rows:
