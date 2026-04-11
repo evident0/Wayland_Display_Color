@@ -5,7 +5,6 @@ Linux RGB Monitor is a GTK4 app for Wayland that gives per-monitor Red/Green/Blu
 Phase 1 target is KDE Plasma on Wayland. It supports:
 
 - Per-output RGB sliders.
-- KDE StatusNotifierItem tray integration.
 - Conflict warnings when gamma control is unavailable.
 
 ## Requirements
@@ -39,7 +38,6 @@ linux-rgb-monitor
 - On GNOME systems where wlroots gamma-control is not exposed, it falls back to Mutter DisplayConfig D-Bus (`SetCrtcGamma`) for per-output RGB control.
 - On KDE systems where gamma-control is not exposed, it falls back to KScreen ICC profile application for coarse RGB adjustments.
 - If another client controls gamma for an output, that output will report a conflict and sliders may not apply.
-- In phase 1, the app does not automatically inhibit KDE Night Light. It only reports a warning when Night Light appears active.
 - Slider range is `-50..0` with integer steps only.
 - `0` means default channel value.
 - Negative values reduce that channel; there are no positive UI values.

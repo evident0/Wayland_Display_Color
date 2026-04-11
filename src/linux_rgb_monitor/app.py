@@ -11,8 +11,6 @@ from gi.repository import Gio, GLib, Gtk
 
 from .config_store import ConfigStore
 from .models import RGBValues
-from .nightlight_status import NightLightStatus
-from .status_notifier import StatusNotifier
 from .wayland_gamma import WaylandGammaController
 
 
@@ -40,12 +38,6 @@ class RGBApplication(Gtk.Application):
 
         self.config = ConfigStore()
         self.gamma = WaylandGammaController()
-        self.nightlight = NightLightStatus()
-        self.status_notifier = StatusNotifier(
-            on_activate=self._on_tray_activate,
-            on_secondary_activate=self._on_tray_secondary_activate,
-            on_context_menu=self._on_tray_context_menu,
-        )
 
         self._poll_id = 0
         self._debounce_id = 0
@@ -150,9 +142,6 @@ class RGBApplication(Gtk.Application):
         if self._poll_id == 0:
             self._poll_id = GLib.timeout_add(100, self._on_poll_wayland)
 
-        if not self.status_notifier.available:
-            self.status_notifier.start()
-
         self._update_banner()
 
     def _on_poll_wayland(self) -> bool:
@@ -166,10 +155,6 @@ class RGBApplication(Gtk.Application):
         messages: list[str] = []
         if self.gamma.error_message:
             messages.append(self.gamma.error_message)
-        if self.nightlight.looks_active():
-            messages.append("KDE Night Light appears active. It can conflict with RGB gamma control.")
-        if self.status_notifier.error_message:
-            messages.append(self.status_notifier.error_message)
 
         conflict_outputs = [info.name for info in self.gamma.list_outputs() if info.conflict]
         if conflict_outputs:
@@ -489,7 +474,6 @@ class RGBApplication(Gtk.Application):
         self._cancel_debounce()
         enabled = switch.get_active()
         self.config.set_enabled(enabled)
-        self.status_notifier.set_active(enabled)
         if not enabled:
             self.gamma.reset_all()
         else:
@@ -497,26 +481,6 @@ class RGBApplication(Gtk.Application):
         for output_key in self.output_rows:
             self._update_output_debug(output_key)
         self._update_banner()
-
-    def _on_tray_activate(self) -> None:
-        if self.window is not None:
-            self.window.present()
-
-    def _on_tray_secondary_activate(self) -> None:
-        enabled = not self.config.get_enabled()
-        self.config.set_enabled(enabled)
-        self.status_notifier.set_active(enabled)
-        if enabled:
-            self.gamma.apply_all(self._all_values())
-        else:
-            self.gamma.reset_all()
-        for output_key in self.output_rows:
-            self._update_output_debug(output_key)
-        self._update_banner()
-
-    def _on_tray_context_menu(self) -> None:
-        if self.window is not None:
-            self.window.present()
 
     def _on_close_request(self, _window: Gtk.ApplicationWindow) -> bool:
         self._shutdown()
@@ -532,7 +496,6 @@ class RGBApplication(Gtk.Application):
             GLib.source_remove(self._poll_id)
             self._poll_id = 0
         self.gamma.shutdown()
-        self.status_notifier.shutdown()
 
 
 def main() -> int:

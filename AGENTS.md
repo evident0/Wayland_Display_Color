@@ -2,13 +2,11 @@
 
 ## Project Goal
 - Build a GTK4 Wayland app for Linux that adjusts Red/Green/Blue channels per monitor.
-- Phase 1 target: KDE Plasma on Wayland, core RGB controls, conflict warnings, and KDE status notifier.
-- Phase 1 non-goal: automatic Night Light inhibition (deferred to phase 2).
+- Phase 1 target: KDE Plasma on Wayland, core RGB controls, and conflict warnings.
 
 ## Runtime Architecture
 - UI: GTK4 (PyGObject).
 - Wayland control path: `pywayland` + `zwlr_gamma_control_manager_v1`.
-- Desktop integration: KDE StatusNotifierItem over D-Bus.
 - Persistence: JSON config in `~/.config/linux-rgb-monitor/config.json`.
 
 ## WORKING BACKENDS
@@ -20,9 +18,7 @@
 - `src/linux_rgb_monitor/app.py`: GTK application and UI logic.
 - `src/linux_rgb_monitor/wayland_gamma.py`: output discovery and gamma ramp apply.
 - `src/linux_rgb_monitor/protocols/wlr_gamma_control_unstable_v1.py`: protocol bindings for gamma control.
-- `src/linux_rgb_monitor/status_notifier.py`: KDE tray registration and interactions.
 - `src/linux_rgb_monitor/config_store.py`: config persistence.
-- `src/linux_rgb_monitor/nightlight_status.py`: read-only KDE Night Light status check.
 
 ## Behavior Requirements
 - Per-output RGB sliders with independent values.
@@ -32,9 +28,7 @@
 - Slider range rule: do not use positive numbers on RGB sliders. Current UI safety range is -50..0.
 - Slider input rule: only integer values are allowed on RGB sliders.
 - Conflict warning when gamma protocol is unavailable or an output control fails.
-- Read-only warning if KDE Night Light appears active.
 - Show a safety warning near sliders to discourage reducing all channels too far at once.
-- KDE-only status notifier path for tray behavior.
 
 ## Development Notes
 - Keep code ASCII-only unless required by file content.
@@ -67,4 +61,3 @@
 - Confirm outputs are listed.
 - Move sliders and verify color changes on supported outputs.
 - Confirm warning appears when protocol unavailable or control is conflicted.
-- Confirm status notifier registration with KDE watcher.
