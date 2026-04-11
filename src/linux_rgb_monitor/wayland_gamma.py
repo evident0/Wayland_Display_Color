@@ -22,7 +22,6 @@ LUMA_WEIGHTS = (0.2126, 0.7152, 0.0722)
 MUTTER_SERVICE = "org.gnome.Mutter.DisplayConfig"
 MUTTER_PATH = "/org/gnome/Mutter/DisplayConfig"
 MUTTER_IFACE = "org.gnome.Mutter.DisplayConfig"
-DBUS_PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
 
 @dataclass
@@ -40,12 +39,8 @@ class WaylandGammaController:
         self._outputs: dict[int, _OutputState] = {}
         self._kscreen_outputs: dict[str, int] = {}
         self._last_icc_path_by_output: dict[str, str] = {}
-        self._reported_brightness_by_output: dict[str, int] = {}
-        self._last_requested_brightness_by_output: dict[str, int] = {}
         self._mutter_crtc_by_output: dict[str, int] = {}
         self._mutter_gamma_size_by_output: dict[str, int] = {}
-        self._mutter_backlight_range_by_output: dict[str, tuple[int, int]] = {}
-        self._mutter_backlight_serial: int | None = None
         self._mutter_bus: MessageBus | None = None
         self.error_message = ""
 
@@ -64,8 +59,6 @@ class WaylandGammaController:
         self._kscreen_outputs = {}
         self._mutter_crtc_by_output = {}
         self._mutter_gamma_size_by_output = {}
-        self._mutter_backlight_range_by_output = {}
-        self._mutter_backlight_serial = None
 
         if prefer_kde_fallback:
             self._kscreen_outputs = self._load_kscreen_output_map()
@@ -288,25 +281,6 @@ class WaylandGammaController:
                 errors.append(f"{output_name}: {message}")
         return errors
 
-    def apply_state(self, output_name: str, values: RGBValues, brightness: int) -> tuple[bool, str]:
-        ok_color, msg_color = self.apply(output_name, values)
-        ok_brightness, msg_brightness = self.set_brightness(output_name, brightness)
-        if ok_color and ok_brightness:
-            return True, ""
-        messages = [message for message in [msg_color, msg_brightness] if message]
-        return False, " | ".join(messages)
-
-    def apply_all_state(self, values_by_output: dict[str, RGBValues], brightness_by_output: dict[str, int]) -> list[str]:
-        errors: list[str] = []
-        outputs = set(values_by_output.keys()) | set(brightness_by_output.keys())
-        for output_name in outputs:
-            values = values_by_output.get(output_name, RGBValues())
-            brightness = brightness_by_output.get(output_name, 100)
-            ok, message = self.apply_state(output_name, values, brightness)
-            if not ok and message:
-                errors.append(f"{output_name}: {message}")
-        return errors
-
     def reset_output(self, output_name: str) -> tuple[bool, str]:
         state = self._find_output(output_name)
         if state is None:
@@ -384,8 +358,6 @@ class WaylandGammaController:
     def _load_mutter_output_map(self) -> int:
         self._mutter_crtc_by_output = {}
         self._mutter_gamma_size_by_output = {}
-        self._mutter_backlight_range_by_output = {}
-        self._mutter_backlight_serial = None
 
         try:
             reply = self._call_mutter("GetResources")
@@ -417,61 +389,9 @@ class WaylandGammaController:
                 self._mutter_gamma_size_by_output[output_name] = gamma_size
                 loaded += 1
 
-            self._refresh_mutter_backlight_state()
             return loaded
         except Exception:
             return 0
-
-    def _refresh_mutter_backlight_state(self) -> None:
-        try:
-            self._mutter_backlight_range_by_output = {}
-            bus = self._ensure_mutter_bus()
-            reply = bus.call_sync(
-                Message(
-                    destination=MUTTER_SERVICE,
-                    path=MUTTER_PATH,
-                    interface=DBUS_PROPS_IFACE,
-                    member="Get",
-                    signature="ss",
-                    body=[MUTTER_IFACE, "Backlight"],
-                )
-            )
-            if reply.message_type != MessageType.METHOD_RETURN or not reply.body:
-                return
-            variant = reply.body[0]
-            payload = getattr(variant, "value", None)
-            if not isinstance(payload, list) or len(payload) != 2:
-                return
-
-            serial = int(payload[0])
-            entries = payload[1]
-            if not isinstance(entries, list):
-                return
-
-            self._mutter_backlight_serial = serial
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                connector_var = entry.get("connector")
-                active_var = entry.get("active")
-                min_var = entry.get("min")
-                max_var = entry.get("max")
-                value_var = entry.get("value")
-
-                connector = str(getattr(connector_var, "value", ""))
-                active = bool(getattr(active_var, "value", False))
-                min_level = int(getattr(min_var, "value", 0))
-                max_level = int(getattr(max_var, "value", 0))
-                value_level = int(getattr(value_var, "value", max_level))
-                if not connector or not active or max_level <= min_level:
-                    continue
-
-                self._mutter_backlight_range_by_output[connector] = (min_level, max_level)
-                ratio = (value_level - min_level) / float(max_level - min_level)
-                percent = int(round(max(0.0, min(1.0, ratio)) * 100.0))
-                self._reported_brightness_by_output[connector] = percent
-        except Exception:
-            return
 
     def _load_kscreen_output_map(self) -> dict[str, int]:
         try:
@@ -484,12 +404,6 @@ class WaylandGammaController:
                 output_id = output.get("id")
                 if isinstance(name, str) and isinstance(output_id, int):
                     mapping[name] = output_id
-                    try:
-                        brightness_raw = float(output.get("brightness", 1.0))
-                    except (TypeError, ValueError):
-                        brightness_raw = 1.0
-                    brightness_percent = int(round(max(0.0, min(1.0, brightness_raw)) * 100.0))
-                    self._reported_brightness_by_output[name] = brightness_percent
             return mapping
         except FileNotFoundError:
             self.error_message = "kscreen-doctor is not installed; KDE fallback backend is unavailable"
@@ -642,13 +556,6 @@ class WaylandGammaController:
             for output in payload.get("outputs", []):
                 if output.get("name") == output_name:
                     current = str(output.get("iccProfilePath", ""))
-                    try:
-                        brightness_raw = float(output.get("brightness", 1.0))
-                    except (TypeError, ValueError):
-                        brightness_raw = 1.0
-                    self._reported_brightness_by_output[output_name] = int(
-                        round(max(0.0, min(1.0, brightness_raw)) * 100.0)
-                    )
                     if current == expected_path:
                         return True, ""
                     return False, (
@@ -658,80 +565,6 @@ class WaylandGammaController:
             return False, f"Verification failed: output {output_name} not found in KScreen"
         except Exception as exc:
             return False, f"Verification failed: could not query KScreen state ({exc})"
-
-    def set_brightness(self, output_name: str, brightness: int) -> tuple[bool, str]:
-        state = self._find_output(output_name)
-        if state is None:
-            return False, f"Unknown output: {output_name}"
-
-        brightness = max(0, min(100, int(brightness)))
-        self._last_requested_brightness_by_output[output_name] = brightness
-
-        if state.info.backend == "mutter":
-            self._refresh_mutter_backlight_state()
-            serial = self._mutter_backlight_serial
-            limits = self._mutter_backlight_range_by_output.get(output_name)
-            if serial is None or limits is None:
-                return False, "Mutter backlight control unavailable for output"
-
-            min_level, max_level = limits
-            target = int(round(min_level + ((brightness / 100.0) * (max_level - min_level))))
-            target = max(min_level, min(max_level, target))
-
-            try:
-                reply = self._call_mutter("SetBacklight", "usi", [int(serial), output_name, target])
-                if reply.message_type != MessageType.METHOD_RETURN:
-                    return False, "Failed to set brightness via Mutter DisplayConfig"
-                self._refresh_mutter_backlight_state()
-                reported = self._reported_brightness_by_output.get(output_name, brightness)
-                if abs(reported - brightness) <= 2:
-                    return True, ""
-                return (
-                    False,
-                    f"Brightness verification failed: expected {brightness} but got {reported}",
-                )
-            except Exception as exc:
-                return False, f"Failed to set brightness through Mutter DisplayConfig: {exc}"
-
-        if output_name not in self._kscreen_outputs:
-            return False, "KScreen output mapping unavailable for brightness control"
-
-        try:
-            self._run_kscreen([f"output.{output_name}.brightness.{brightness}"])
-            verified, message = self._verify_brightness(output_name, brightness)
-            if verified:
-                return True, ""
-            return False, message
-        except FileNotFoundError:
-            return False, "kscreen-doctor not found for brightness control"
-        except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or "").strip()
-            return False, stderr or "Failed to set brightness through kscreen-doctor"
-        except Exception as exc:
-            return False, f"Failed to set brightness: {exc}"
-
-    def _verify_brightness(self, output_name: str, expected_brightness: int) -> tuple[bool, str]:
-        try:
-            result = self._run_kscreen(["-j"])
-            payload = json.loads(result.stdout)
-            for output in payload.get("outputs", []):
-                if output.get("name") != output_name:
-                    continue
-                try:
-                    brightness_raw = float(output.get("brightness", 1.0))
-                except (TypeError, ValueError):
-                    brightness_raw = 1.0
-                reported = int(round(max(0.0, min(1.0, brightness_raw)) * 100.0))
-                self._reported_brightness_by_output[output_name] = reported
-                if abs(reported - expected_brightness) <= 1:
-                    return True, ""
-                return (
-                    False,
-                    f"Brightness verification failed: expected {expected_brightness} but got {reported}",
-                )
-            return False, f"Brightness verification failed: output {output_name} not found"
-        except Exception as exc:
-            return False, f"Brightness verification failed: {exc}"
 
     def _write_icc_profile(self, output_name: str, values: RGBValues) -> str:
         profile_dir = Path.home() / ".config" / "linux-rgb-monitor" / "icc"
@@ -893,12 +726,6 @@ class WaylandGammaController:
         if state.info.backend == "icc" and not neutral:
             expected_path = str(self._icc_profile_path(output_name, values))
 
-        requested_brightness = self._last_requested_brightness_by_output.get(
-            output_name,
-            self._reported_brightness_by_output.get(output_name, 100),
-        )
-        reported_brightness = self._reported_brightness_by_output.get(output_name, 100)
-
         return {
             "output": output_name,
             "backend": state.info.backend or "none",
@@ -912,8 +739,6 @@ class WaylandGammaController:
             "requested_relative_brightness": f"{desired_luma * 100.0:.1f}%",
             "luma_compensation": f"x{compensation:.3f}",
             "color_spread": f"{spread * 100.0:.1f}%",
-            "requested_brightness": f"{requested_brightness}%",
-            "reported_brightness": f"{reported_brightness}%",
             "tone_curve": "vcgt linear channel attenuation",
             "contrast_model": "unity (no extra contrast curve)",
             "black_point": "0.0% lift",

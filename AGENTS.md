@@ -2,7 +2,7 @@
 
 ## Project Goal
 - Build a GTK4 Wayland app for Linux that adjusts Red/Green/Blue channels per monitor.
-- Phase 1 target: KDE Plasma on Wayland, core RGB controls, conflict warnings, presets, KDE status notifier, autostart.
+- Phase 1 target: KDE Plasma on Wayland, core RGB controls, conflict warnings, and KDE status notifier.
 - Phase 1 non-goal: automatic Night Light inhibition (deferred to phase 2).
 
 ## Runtime Architecture
@@ -21,21 +21,19 @@
 - `src/linux_rgb_monitor/wayland_gamma.py`: output discovery and gamma ramp apply.
 - `src/linux_rgb_monitor/protocols/wlr_gamma_control_unstable_v1.py`: protocol bindings for gamma control.
 - `src/linux_rgb_monitor/status_notifier.py`: KDE tray registration and interactions.
-- `src/linux_rgb_monitor/config_store.py`: config/preset persistence.
+- `src/linux_rgb_monitor/config_store.py`: config persistence.
 - `src/linux_rgb_monitor/nightlight_status.py`: read-only KDE Night Light status check.
-- `src/linux_rgb_monitor/autostart.py`: `~/.config/autostart` management.
 
 ## Behavior Requirements
-- Per-output brightness slider (0-100) for test diagnostics.
 - Per-output RGB sliders with independent values.
 - RGB slider defaults: Red=0, Green=0, Blue=0 means default colors (no change).
 - RGB slider direction rule: moving a channel slider left to a negative value reduces that channel.
 - Example rule: if Red is moved to -5, Red is reduced while Green and Blue remain at 0, so the image appears relatively more green/blue.
-- Slider range rule: do not use positive numbers on RGB sliders.
+- Slider range rule: do not use positive numbers on RGB sliders. Current UI safety range is -50..0.
 - Slider input rule: only integer values are allowed on RGB sliders.
 - Conflict warning when gamma protocol is unavailable or an output control fails.
 - Read-only warning if KDE Night Light appears active.
-- Presets and quick toggles.
+- Show a safety warning near sliders to discourage reducing all channels too far at once.
 - KDE-only status notifier path for tray behavior.
 
 ## Development Notes
@@ -46,9 +44,8 @@
 ## External Files and Runtime Side Effects
 - Any file read/written outside the project directory must be documented here.
 - Current external paths used by this project:
-  - `~/.config/linux-rgb-monitor/config.json`: persisted app state and presets.
+  - `~/.config/linux-rgb-monitor/config.json`: persisted app state.
   - `~/.config/linux-rgb-monitor/icc/*.icc`: generated ICC profiles for KDE fallback backend.
-  - `~/.config/autostart/linux-rgb-monitor.desktop`: optional autostart entry.
   - `/tmp/linux-rgb-monitor.log`: optional runtime log when started with nohup for testing.
 - If new external paths are introduced, update this section in the same change.
 
@@ -70,5 +67,4 @@
 - Confirm outputs are listed.
 - Move sliders and verify color changes on supported outputs.
 - Confirm warning appears when protocol unavailable or control is conflicted.
-- Confirm preset save/apply/delete works.
 - Confirm status notifier registration with KDE watcher.

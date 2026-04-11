@@ -9,7 +9,6 @@ gi.require_version("Gio", "2.0")
 
 from gi.repository import Gio, GLib, Gtk
 
-from .autostart import set_autostart
 from .config_store import ConfigStore
 from .models import RGBValues
 from .nightlight_status import NightLightStatus
@@ -18,7 +17,7 @@ from .wayland_gamma import WaylandGammaController
 
 
 APP_ID = "com.linuxrgbmonitor.App"
-UI_MIN = -100.0
+UI_MIN = -50.0
 UI_MAX = 0.0
 UI_STEP = 1.0
 CHANNEL_REDUCTION_MAX = 1.0
@@ -85,50 +84,12 @@ class RGBApplication(Gtk.Application):
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         root.append(controls)
 
-        apply_all_btn = Gtk.Button(label="Apply All")
-        apply_all_btn.connect("clicked", self._on_apply_all_clicked)
-        controls.append(apply_all_btn)
-
-        reset_all_btn = Gtk.Button(label="Reset All")
-        reset_all_btn.connect("clicked", self._on_reset_all_clicked)
-        controls.append(reset_all_btn)
-
-        refresh_btn = Gtk.Button(label="Refresh Outputs")
-        refresh_btn.connect("clicked", self._on_refresh_clicked)
-        controls.append(refresh_btn)
-
         enabled_switch = Gtk.Switch(active=self.config.get_enabled())
         enabled_switch.connect("notify::active", self._on_enabled_toggled)
         enabled_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         enabled_row.append(Gtk.Label(label="Enabled", xalign=0))
         enabled_row.append(enabled_switch)
         controls.append(enabled_row)
-
-        autostart_switch = Gtk.Switch(active=self.config.get_autostart())
-        autostart_switch.connect("notify::active", self._on_autostart_toggled)
-        autostart_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        autostart_row.append(Gtk.Label(label="Autostart", xalign=0))
-        autostart_row.append(autostart_switch)
-        controls.append(autostart_row)
-
-        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        root.append(preset_row)
-
-        self.preset_combo = Gtk.ComboBoxText()
-        self._reload_preset_combo()
-        preset_row.append(self.preset_combo)
-
-        apply_preset_btn = Gtk.Button(label="Apply Preset")
-        apply_preset_btn.connect("clicked", self._on_apply_preset_clicked)
-        preset_row.append(apply_preset_btn)
-
-        save_preset_btn = Gtk.Button(label="Save Preset")
-        save_preset_btn.connect("clicked", self._on_save_preset_clicked)
-        preset_row.append(save_preset_btn)
-
-        delete_preset_btn = Gtk.Button(label="Delete Preset")
-        delete_preset_btn.connect("clicked", self._on_delete_preset_clicked)
-        preset_row.append(delete_preset_btn)
 
         scroller = Gtk.ScrolledWindow()
         scroller.set_vexpand(True)
@@ -222,6 +183,16 @@ class RGBApplication(Gtk.Application):
                 warning.add_css_class("error")
                 frame_box.append(warning)
 
+            safety_warning = Gtk.Label(
+                label=(
+                    "Warning: Do not reduce all RGB sliders too far at once. "
+                    "You may make the screen difficult to see."
+                ),
+                xalign=0,
+            )
+            safety_warning.set_wrap(True)
+            frame_box.append(safety_warning)
+
             sliders: dict[str, dict[str, object]] = {}
             for channel, value in (("Red", saved.red), ("Green", saved.green), ("Blue", saved.blue)):
                 channel_key = channel.lower()
@@ -247,10 +218,6 @@ class RGBApplication(Gtk.Application):
                 sliders[channel_key] = {"scale": scale, "spin": spin}
 
             button_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            apply_btn = Gtk.Button(label="Apply")
-            apply_btn.connect("clicked", self._on_apply_single_clicked, output_key)
-            button_row.append(apply_btn)
-
             reset_btn = Gtk.Button(label="Reset")
             reset_btn.connect("clicked", self._on_reset_single_clicked, output_key)
             button_row.append(reset_btn)
@@ -370,10 +337,7 @@ class RGBApplication(Gtk.Application):
             "profile_scales",
             "relative_brightness",
             "requested_relative_brightness",
-            "luma_compensation",
             "color_spread",
-            "requested_brightness",
-            "reported_brightness",
             "tone_curve",
             "contrast_model",
             "black_point",
@@ -390,15 +354,6 @@ class RGBApplication(Gtk.Application):
                 lines.append(f"{key}: {value}")
         label.set_label("\n".join(lines))
 
-    def _on_apply_single_clicked(self, _button: Gtk.Button, output_key: str) -> None:
-        values = self._collect_values(output_key)
-        ok, message = self.gamma.apply(output_key, values)
-        if not ok and message and self.banner_label is not None:
-            self.banner_label.set_label(message)
-        self.config.set_output_values(output_key, values)
-        self._update_output_debug(output_key)
-        self._update_banner()
-
     def _on_reset_single_clicked(self, _button: Gtk.Button, output_key: str) -> None:
         self._cancel_debounce()
         self._set_output_ui_values(output_key, RGBValues())
@@ -412,42 +367,6 @@ class RGBApplication(Gtk.Application):
         self._update_output_debug(output_key)
         self._update_banner()
 
-    def _on_apply_all_clicked(self, _button: Gtk.Button) -> None:
-        if not self.config.get_enabled():
-            self._update_banner()
-            return
-        all_values = self._all_values()
-        errors = self.gamma.apply_all(all_values)
-        for output_key, values in all_values.items():
-            self.config.set_output_values(output_key, values)
-        for output_key in self.output_rows:
-            self._update_output_debug(output_key)
-        if errors and self.banner_label is not None:
-            self.banner_label.set_label(" | ".join(errors))
-        self._update_banner()
-
-    def _on_reset_all_clicked(self, _button: Gtk.Button) -> None:
-        self._cancel_debounce()
-        for output_key in self.output_rows:
-            self._set_output_ui_values(output_key, RGBValues())
-        errors = self.gamma.reset_all()
-        for output_key in self.output_rows:
-            if self.gamma.backend_requires_neutral_profile(output_key):
-                self.config.set_output_values(output_key, RGBValues())
-            else:
-                self.config.set_output_values(output_key, RGBValues(red=1.0, green=1.0, blue=1.0))
-            self._update_output_debug(output_key)
-        if errors and self.banner_label is not None:
-            self.banner_label.set_label(" | ".join(errors))
-        self._update_banner()
-
-    def _on_refresh_clicked(self, _button: Gtk.Button) -> None:
-        self._cancel_debounce()
-        self.gamma.shutdown()
-        self.gamma = WaylandGammaController()
-        self.gamma.connect()
-        self._rebuild_outputs_ui()
-
     def _on_enabled_toggled(self, switch: Gtk.Switch, _pspec: object) -> None:
         self._cancel_debounce()
         enabled = switch.get_active()
@@ -460,74 +379,6 @@ class RGBApplication(Gtk.Application):
         for output_key in self.output_rows:
             self._update_output_debug(output_key)
         self._update_banner()
-
-    def _on_autostart_toggled(self, switch: Gtk.Switch, _pspec: object) -> None:
-        enabled = switch.get_active()
-        self.config.set_autostart(enabled)
-        set_autostart(enabled)
-
-    def _reload_preset_combo(self) -> None:
-        self.preset_combo.remove_all()
-        for name in self.config.list_presets():
-            self.preset_combo.append_text(name)
-        if self.config.list_presets():
-            self.preset_combo.set_active(0)
-
-    def _ask_text(self, title: str, callback) -> None:
-        if self.window is None:
-            return
-        dialog = Gtk.Dialog(title=title, transient_for=self.window, modal=True)
-        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dialog.add_button("OK", Gtk.ResponseType.OK)
-        content = dialog.get_content_area()
-        entry = Gtk.Entry()
-        entry.set_hexpand(True)
-        content.append(entry)
-
-        def on_response(dlg: Gtk.Dialog, response: int) -> None:
-            try:
-                if response == Gtk.ResponseType.OK:
-                    callback(entry.get_text())
-            finally:
-                dlg.destroy()
-
-        dialog.connect("response", on_response)
-        dialog.present()
-
-    def _selected_preset(self) -> str:
-        text = self.preset_combo.get_active_text()
-        return text if text is not None else ""
-
-    def _on_save_preset_clicked(self, _button: Gtk.Button) -> None:
-        def save(name: str) -> None:
-            self.config.save_preset(name, self._all_values())
-            self._reload_preset_combo()
-
-        self._ask_text("Save Preset", save)
-
-    def _on_apply_preset_clicked(self, _button: Gtk.Button) -> None:
-        name = self._selected_preset()
-        if not name:
-            return
-        values = self.config.load_preset(name)
-        for output_key, rgb in values.items():
-            if output_key not in self.output_rows:
-                continue
-            self._set_output_ui_values(output_key, rgb)
-            self.config.set_output_values(output_key, rgb)
-
-        if self.config.get_enabled():
-            self.gamma.apply_all(self._all_values())
-        for output_key in self.output_rows:
-            self._update_output_debug(output_key)
-        self._update_banner()
-
-    def _on_delete_preset_clicked(self, _button: Gtk.Button) -> None:
-        name = self._selected_preset()
-        if not name:
-            return
-        self.config.delete_preset(name)
-        self._reload_preset_combo()
 
     def _on_tray_activate(self) -> None:
         if self.window is not None:
