@@ -19,6 +19,7 @@ from .protocols import ZwlrGammaControlManagerV1
 
 KSCREEN_TIMEOUT_SECONDS = 8
 LUMA_WEIGHTS = (0.2126, 0.7152, 0.0722)
+SATURATION_CURVE_STRENGTH = 1.25
 MUTTER_SERVICE = "org.gnome.Mutter.DisplayConfig"
 MUTTER_PATH = "/org/gnome/Mutter/DisplayConfig"
 MUTTER_IFACE = "org.gnome.Mutter.DisplayConfig"
@@ -260,7 +261,7 @@ class WaylandGammaController:
         if state.info.conflict:
             return False, state.info.conflict
 
-        scales = self._derive_effective_scales(self._derive_display_scales(values))
+        scales = self._derive_effective_scales(self._derive_display_scales(values), values.saturation)
         fd = self._create_gamma_fd(state.info.gamma_size, scales, values.saturation, values.contrast, values.gamma)
         try:
             state.gamma_proxy.set_gamma(fd)
@@ -533,7 +534,7 @@ class WaylandGammaController:
             return False, "Mutter CRTC mapping unavailable"
 
         values = values.clamp()
-        scales = self._derive_effective_scales(self._derive_display_scales(values))
+        scales = self._derive_effective_scales(self._derive_display_scales(values), values.saturation)
         red = self._gamma_curve_values(gamma_size, scales[0], values.saturation, values.contrast, values.gamma)
         green = self._gamma_curve_values(gamma_size, scales[1], values.saturation, values.contrast, values.gamma)
         blue = self._gamma_curve_values(gamma_size, scales[2], values.saturation, values.contrast, values.gamma)
@@ -611,7 +612,7 @@ class WaylandGammaController:
         profile_dir = Path.home() / ".config" / "linux-rgb-monitor" / "icc"
         safe_name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in output_name)
         desired = WaylandGammaController._derive_display_scales(values)
-        red, green, blue = WaylandGammaController._derive_effective_scales(desired)
+        red, green, blue = WaylandGammaController._derive_effective_scales(desired, values.saturation)
         red = int(round(red * 1000.0))
         green = int(round(green * 1000.0))
         blue = int(round(blue * 1000.0))
@@ -624,7 +625,9 @@ class WaylandGammaController:
         values = values.clamp()
 
         desired_red, desired_green, desired_blue = self._derive_display_scales(values)
-        red_scale, green_scale, blue_scale = self._derive_effective_scales((desired_red, desired_green, desired_blue))
+        red_scale, green_scale, blue_scale = self._derive_effective_scales(
+            (desired_red, desired_green, desired_blue), values.saturation
+        )
 
         def s15f16(number: float) -> int:
             return int(round(number * 65536.0))
@@ -737,10 +740,11 @@ class WaylandGammaController:
     def _apply_saturation_curve(value: float, saturation: float) -> float:
         x = max(0.0, min(1.0, float(value)))
         sat = max(0.0, min(2.0, float(saturation)))
+        sat_adj = max(0.0, min(2.5, sat**SATURATION_CURVE_STRENGTH))
         distance = (x - 0.5) * 2.0
         if abs(distance) < 1e-9:
             return 0.5
-        exponent = 2.0 ** ((1.0 - sat) * 2.0)
+        exponent = 2.0 ** ((1.0 - sat_adj) * 2.0)
         mapped = (abs(distance) ** exponent) * (1.0 if distance >= 0.0 else -1.0)
         return max(0.0, min(1.0, 0.5 + (mapped * 0.5)))
 
@@ -778,10 +782,11 @@ class WaylandGammaController:
         green = max(0.0, min(1.0, float(desired_scales[1])))
         blue = max(0.0, min(1.0, float(desired_scales[2])))
         sat = max(0.0, min(2.0, float(saturation)))
+        sat_adj = sat**SATURATION_CURVE_STRENGTH
         luma = (LUMA_WEIGHTS[0] * red) + (LUMA_WEIGHTS[1] * green) + (LUMA_WEIGHTS[2] * blue)
-        mixed_red = max(0.0, min(1.0, luma + ((red - luma) * sat)))
-        mixed_green = max(0.0, min(1.0, luma + ((green - luma) * sat)))
-        mixed_blue = max(0.0, min(1.0, luma + ((blue - luma) * sat)))
+        mixed_red = max(0.0, min(1.0, luma + (sat_adj * (red - luma))))
+        mixed_green = max(0.0, min(1.0, luma + (sat_adj * (green - luma))))
+        mixed_blue = max(0.0, min(1.0, luma + (sat_adj * (blue - luma))))
         return (mixed_red, mixed_green, mixed_blue)
 
     def get_debug_snapshot(self, output_name: str, values: RGBValues) -> dict[str, str]:
@@ -812,6 +817,7 @@ class WaylandGammaController:
             "conflict": state.info.conflict or "none",
             "requested_rgb": f"R {values.red:.3f}, G {values.green:.3f}, B {values.blue:.3f}",
             "requested_saturation": f"{values.saturation * 100.0:.1f}%",
+            "effective_saturation": f"{(max(0.0, min(2.0, values.saturation)) ** SATURATION_CURVE_STRENGTH) * 100.0:.1f}%",
             "requested_contrast": f"{values.contrast * 100.0:.1f}%",
             "requested_gamma": f"{values.gamma * 100.0:.1f}%",
             "derived_scales": f"R {desired_scales[0]:.3f}, G {desired_scales[1]:.3f}, B {desired_scales[2]:.3f}",
@@ -822,7 +828,10 @@ class WaylandGammaController:
             "color_spread": f"{spread * 100.0:.1f}%",
             "tone_curve": "vcgt attenuation + saturation + gamma + contrast",
             "contrast_model": "midpoint linear contrast",
-            "saturation_model": "channel spread around luma",
+            "saturation_model": (
+                "hybrid approximation: luma mix on channel scales + tone curve, "
+                f"s_adj = sat^{SATURATION_CURVE_STRENGTH:.2f}"
+            ),
             "black_point": "0.0% lift",
             "neutral": str(neutral),
             "expected_icc_path": expected_path or "<cleared>",

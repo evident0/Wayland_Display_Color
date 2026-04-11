@@ -500,6 +500,7 @@ class RGBApplication(Gtk.Application):
             "conflict",
             "requested_rgb",
             "requested_saturation",
+            "effective_saturation",
             "requested_contrast",
             "requested_gamma",
             "derived_scales",
