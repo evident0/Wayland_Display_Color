@@ -47,6 +47,9 @@ class ConfigStore:
             red=float(raw.get("red", 1.0)),
             green=float(raw.get("green", 1.0)),
             blue=float(raw.get("blue", 1.0)),
+            saturation=float(raw.get("saturation", 1.0)),
+            contrast=float(raw.get("contrast", 1.0)),
+            gamma=float(raw.get("gamma", 1.0)),
         ).clamp()
 
     def set_output_values(self, output_key: str, values: RGBValues) -> None:
@@ -56,5 +59,8 @@ class ConfigStore:
             "red": values.red,
             "green": values.green,
             "blue": values.blue,
+            "saturation": values.saturation,
+            "contrast": values.contrast,
+            "gamma": values.gamma,
         }
         self.save()
