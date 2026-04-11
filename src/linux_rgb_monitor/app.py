@@ -21,9 +21,6 @@ UI_MIN = -50.0
 UI_MAX = 0.0
 UI_STEP = 1.0
 CHANNEL_REDUCTION_MAX = 1.0
-SATURATION_UI_MIN = -100.0
-SATURATION_UI_MAX = 100.0
-SATURATION_UI_STEP = 1.0
 CONTRAST_UI_MIN = -100.0
 CONTRAST_UI_MAX = 100.0
 CONTRAST_UI_STEP = 1.0
@@ -65,18 +62,6 @@ class RGBApplication(Gtk.Application):
         value = float(ui_value)
         multiplier = 1.0 - (((-value) / 100.0) * CHANNEL_REDUCTION_MAX)
         return max(0.0, min(1.0, multiplier))
-
-    @staticmethod
-    def _saturation_to_ui_value(saturation: float) -> float:
-        value = max(0.0, min(2.0, float(saturation)))
-        ui = (value - 1.0) * 100.0
-        return max(SATURATION_UI_MIN, min(SATURATION_UI_MAX, round(ui)))
-
-    @staticmethod
-    def _ui_value_to_saturation(ui_value: float) -> float:
-        value = float(ui_value)
-        saturation = 1.0 + (value / 100.0)
-        return max(0.0, min(2.0, saturation))
 
     @staticmethod
     def _factor_to_centered_ui(value: float, minimum: float, maximum: float) -> float:
@@ -278,35 +263,6 @@ class RGBApplication(Gtk.Application):
                 frame_box.append(row)
                 sliders[channel_key] = {"scale": scale, "spin": spin}
 
-            saturation_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            saturation_row.append(Gtk.Label(label="Saturation", xalign=0))
-            saturation_ui = self._saturation_to_ui_value(saved.saturation)
-            saturation_adjustment = Gtk.Adjustment(
-                value=saturation_ui,
-                lower=SATURATION_UI_MIN,
-                upper=SATURATION_UI_MAX,
-                step_increment=SATURATION_UI_STEP,
-            )
-            saturation_spin = Gtk.SpinButton(adjustment=saturation_adjustment, climb_rate=1.0, digits=0)
-            saturation_spin.set_numeric(True)
-            saturation_spin.set_width_chars(7)
-            saturation_spin.connect("value-changed", self._on_channel_spin_changed, output_key, "saturation")
-            saturation_row.append(saturation_spin)
-
-            saturation_scale = Gtk.Scale.new_with_range(
-                Gtk.Orientation.HORIZONTAL,
-                SATURATION_UI_MIN,
-                SATURATION_UI_MAX,
-                SATURATION_UI_STEP,
-            )
-            saturation_scale.set_hexpand(True)
-            saturation_scale.set_digits(0)
-            saturation_scale.set_value(saturation_ui)
-            saturation_scale.connect("value-changed", self._on_channel_scale_changed, output_key, "saturation")
-            saturation_row.append(saturation_scale)
-            frame_box.append(saturation_row)
-            sliders["saturation"] = {"scale": saturation_scale, "spin": saturation_spin}
-
             contrast_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             contrast_row.append(Gtk.Label(label="Contrast", xalign=0))
             contrast_ui = self._contrast_to_ui_value(saved.contrast)
@@ -394,7 +350,6 @@ class RGBApplication(Gtk.Application):
             red=self._ui_value_to_multiplier(row["red"]["spin"].get_value()),
             green=self._ui_value_to_multiplier(row["green"]["spin"].get_value()),
             blue=self._ui_value_to_multiplier(row["blue"]["spin"].get_value()),
-            saturation=self._ui_value_to_saturation(row["saturation"]["spin"].get_value()),
             contrast=self._ui_value_to_contrast(row["contrast"]["spin"].get_value()),
             gamma=self._ui_value_to_gamma(row["gamma"]["spin"].get_value()),
         ).clamp()
@@ -467,11 +422,6 @@ class RGBApplication(Gtk.Application):
                 spin: Gtk.SpinButton = row[channel]["spin"]  # type: ignore[assignment]
                 scale.set_value(ui_value)
                 spin.set_value(ui_value)
-            saturation_ui = self._saturation_to_ui_value(values.saturation)
-            saturation_scale: Gtk.Scale = row["saturation"]["scale"]  # type: ignore[assignment]
-            saturation_spin: Gtk.SpinButton = row["saturation"]["spin"]  # type: ignore[assignment]
-            saturation_scale.set_value(saturation_ui)
-            saturation_spin.set_value(saturation_ui)
             contrast_ui = self._contrast_to_ui_value(values.contrast)
             contrast_scale: Gtk.Scale = row["contrast"]["scale"]  # type: ignore[assignment]
             contrast_spin: Gtk.SpinButton = row["contrast"]["spin"]  # type: ignore[assignment]
@@ -499,8 +449,6 @@ class RGBApplication(Gtk.Application):
             "gamma_size",
             "conflict",
             "requested_rgb",
-            "requested_saturation",
-            "effective_saturation",
             "requested_contrast",
             "requested_gamma",
             "derived_scales",

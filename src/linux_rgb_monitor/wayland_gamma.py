@@ -19,7 +19,6 @@ from .protocols import ZwlrGammaControlManagerV1
 
 KSCREEN_TIMEOUT_SECONDS = 8
 LUMA_WEIGHTS = (0.2126, 0.7152, 0.0722)
-SATURATION_CURVE_STRENGTH = 1.25
 MUTTER_SERVICE = "org.gnome.Mutter.DisplayConfig"
 MUTTER_PATH = "/org/gnome/Mutter/DisplayConfig"
 MUTTER_IFACE = "org.gnome.Mutter.DisplayConfig"
@@ -261,8 +260,8 @@ class WaylandGammaController:
         if state.info.conflict:
             return False, state.info.conflict
 
-        scales = self._derive_effective_scales(self._derive_display_scales(values), values.saturation)
-        fd = self._create_gamma_fd(state.info.gamma_size, scales, values.saturation, values.contrast, values.gamma)
+        scales = self._derive_effective_scales(self._derive_display_scales(values))
+        fd = self._create_gamma_fd(state.info.gamma_size, scales, values.contrast, values.gamma)
         try:
             state.gamma_proxy.set_gamma(fd)
             if self._display is not None:
@@ -313,22 +312,18 @@ class WaylandGammaController:
                 return state
         return None
 
-    def _create_gamma_fd(
-        self, size: int, scales: tuple[float, float, float], saturation: float, contrast: float, gamma: float
-    ) -> int:
+    def _create_gamma_fd(self, size: int, scales: tuple[float, float, float], contrast: float, gamma: float) -> int:
         if size <= 0:
             raise ValueError("Gamma size must be > 0")
 
         with tempfile.TemporaryFile() as temp:
-            table = self._build_gamma_table(size, scales, saturation, contrast, gamma)
+            table = self._build_gamma_table(size, scales, contrast, gamma)
             temp.write(table)
             temp.flush()
             return os.dup(temp.fileno())
 
     @staticmethod
-    def _build_gamma_table(
-        size: int, scales: tuple[float, float, float], saturation: float, contrast: float, gamma: float
-    ) -> bytes:
+    def _build_gamma_table(size: int, scales: tuple[float, float, float], contrast: float, gamma: float) -> bytes:
         if size == 1:
             base = [1.0]
         else:
@@ -336,7 +331,7 @@ class WaylandGammaController:
 
         def scale_channel(multiplier: float) -> bytes:
             m = max(0.0, min(1.0, float(multiplier)))
-            tone_values = [WaylandGammaController._apply_tone_curve(v, saturation, contrast, gamma) for v in base]
+            tone_values = [WaylandGammaController._apply_tone_curve(v, contrast, gamma) for v in base]
             return b"".join(
                 struct.pack(
                     "<H",
@@ -501,9 +496,7 @@ class WaylandGammaController:
             return False, f"Failed to apply ICC fallback: {exc}"
 
     @staticmethod
-    def _gamma_curve_values(
-        size: int, multiplier: float, saturation: float, contrast: float, gamma: float
-    ) -> list[int]:
+    def _gamma_curve_values(size: int, multiplier: float, contrast: float, gamma: float) -> list[int]:
         if size <= 0:
             return []
         if size == 1:
@@ -518,7 +511,7 @@ class WaylandGammaController:
                     65535,
                     int(
                         round(
-                            WaylandGammaController._apply_tone_curve(value, saturation, contrast, gamma) * 65535.0 * m
+                            WaylandGammaController._apply_tone_curve(value, contrast, gamma) * 65535.0 * m
                         )
                     ),
                 ),
@@ -534,10 +527,10 @@ class WaylandGammaController:
             return False, "Mutter CRTC mapping unavailable"
 
         values = values.clamp()
-        scales = self._derive_effective_scales(self._derive_display_scales(values), values.saturation)
-        red = self._gamma_curve_values(gamma_size, scales[0], values.saturation, values.contrast, values.gamma)
-        green = self._gamma_curve_values(gamma_size, scales[1], values.saturation, values.contrast, values.gamma)
-        blue = self._gamma_curve_values(gamma_size, scales[2], values.saturation, values.contrast, values.gamma)
+        scales = self._derive_effective_scales(self._derive_display_scales(values))
+        red = self._gamma_curve_values(gamma_size, scales[0], values.contrast, values.gamma)
+        green = self._gamma_curve_values(gamma_size, scales[1], values.contrast, values.gamma)
+        blue = self._gamma_curve_values(gamma_size, scales[2], values.contrast, values.gamma)
 
         try:
             resources = self._call_mutter("GetResources")
@@ -612,22 +605,19 @@ class WaylandGammaController:
         profile_dir = Path.home() / ".config" / "linux-rgb-monitor" / "icc"
         safe_name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in output_name)
         desired = WaylandGammaController._derive_display_scales(values)
-        red, green, blue = WaylandGammaController._derive_effective_scales(desired, values.saturation)
+        red, green, blue = WaylandGammaController._derive_effective_scales(desired)
         red = int(round(red * 1000.0))
         green = int(round(green * 1000.0))
         blue = int(round(blue * 1000.0))
-        saturation = int(round(max(0.0, min(2.0, float(values.saturation))) * 1000.0))
         contrast = int(round(max(0.5, min(2.0, float(values.contrast))) * 1000.0))
         gamma = int(round(max(0.5, min(2.5, float(values.gamma))) * 1000.0))
-        return profile_dir / f"{safe_name}-r{red}-g{green}-b{blue}-s{saturation}-c{contrast}-gm{gamma}.icc"
+        return profile_dir / f"{safe_name}-r{red}-g{green}-b{blue}-c{contrast}-gm{gamma}.icc"
 
     def _build_icc_profile(self, values: RGBValues) -> bytes:
         values = values.clamp()
 
         desired_red, desired_green, desired_blue = self._derive_display_scales(values)
-        red_scale, green_scale, blue_scale = self._derive_effective_scales(
-            (desired_red, desired_green, desired_blue), values.saturation
-        )
+        red_scale, green_scale, blue_scale = self._derive_effective_scales((desired_red, desired_green, desired_blue))
 
         def s15f16(number: float) -> int:
             return int(round(number * 65536.0))
@@ -668,7 +658,7 @@ class WaylandGammaController:
                     base = index / 255.0
                     shaped = min(
                         1.0,
-                        self._apply_tone_curve(base, values.saturation, values.contrast, values.gamma) * channel_scale,
+                        self._apply_tone_curve(base, values.contrast, values.gamma) * channel_scale,
                     )
                     value = int(round(max(0.0, min(1.0, shaped)) * 65535.0))
                     data.extend(u16(value))
@@ -731,22 +721,9 @@ class WaylandGammaController:
             abs(values.red - 1.0) < 0.0005
             and abs(values.green - 1.0) < 0.0005
             and abs(values.blue - 1.0) < 0.0005
-            and abs(values.saturation - 1.0) < 0.0005
             and abs(values.contrast - 1.0) < 0.0005
             and abs(values.gamma - 1.0) < 0.0005
         )
-
-    @staticmethod
-    def _apply_saturation_curve(value: float, saturation: float) -> float:
-        x = max(0.0, min(1.0, float(value)))
-        sat = max(0.0, min(2.0, float(saturation)))
-        sat_adj = max(0.0, min(2.5, sat**SATURATION_CURVE_STRENGTH))
-        distance = (x - 0.5) * 2.0
-        if abs(distance) < 1e-9:
-            return 0.5
-        exponent = 2.0 ** ((1.0 - sat_adj) * 2.0)
-        mapped = (abs(distance) ** exponent) * (1.0 if distance >= 0.0 else -1.0)
-        return max(0.0, min(1.0, 0.5 + (mapped * 0.5)))
 
     @staticmethod
     def _apply_gamma_curve(value: float, gamma: float) -> float:
@@ -762,9 +739,8 @@ class WaylandGammaController:
         return max(0.0, min(1.0, 0.5 + ((x - 0.5) * c)))
 
     @staticmethod
-    def _apply_tone_curve(value: float, saturation: float, contrast: float, gamma: float) -> float:
-        x = WaylandGammaController._apply_saturation_curve(value, saturation)
-        x = WaylandGammaController._apply_gamma_curve(x, gamma)
+    def _apply_tone_curve(value: float, contrast: float, gamma: float) -> float:
+        x = WaylandGammaController._apply_gamma_curve(value, gamma)
         return WaylandGammaController._apply_contrast_curve(x, contrast)
 
     @staticmethod
@@ -775,19 +751,11 @@ class WaylandGammaController:
         return (red, green, blue)
 
     @staticmethod
-    def _derive_effective_scales(
-        desired_scales: tuple[float, float, float], saturation: float = 1.0
-    ) -> tuple[float, float, float]:
+    def _derive_effective_scales(desired_scales: tuple[float, float, float]) -> tuple[float, float, float]:
         red = max(0.0, min(1.0, float(desired_scales[0])))
         green = max(0.0, min(1.0, float(desired_scales[1])))
         blue = max(0.0, min(1.0, float(desired_scales[2])))
-        sat = max(0.0, min(2.0, float(saturation)))
-        sat_adj = sat**SATURATION_CURVE_STRENGTH
-        luma = (LUMA_WEIGHTS[0] * red) + (LUMA_WEIGHTS[1] * green) + (LUMA_WEIGHTS[2] * blue)
-        mixed_red = max(0.0, min(1.0, luma + (sat_adj * (red - luma))))
-        mixed_green = max(0.0, min(1.0, luma + (sat_adj * (green - luma))))
-        mixed_blue = max(0.0, min(1.0, luma + (sat_adj * (blue - luma))))
-        return (mixed_red, mixed_green, mixed_blue)
+        return (red, green, blue)
 
     def get_debug_snapshot(self, output_name: str, values: RGBValues) -> dict[str, str]:
         state = self._find_output(output_name)
@@ -797,9 +765,9 @@ class WaylandGammaController:
                 "error": "Output not found",
             }
 
-        values = RGBValues(values.red, values.green, values.blue, values.saturation, values.contrast, values.gamma).clamp()
+        values = RGBValues(values.red, values.green, values.blue, values.contrast, values.gamma).clamp()
         desired_scales = self._derive_display_scales(values)
-        scales = self._derive_effective_scales(desired_scales, values.saturation)
+        scales = self._derive_effective_scales(desired_scales)
         desired_luma = (LUMA_WEIGHTS[0] * desired_scales[0]) + (LUMA_WEIGHTS[1] * desired_scales[1]) + (LUMA_WEIGHTS[2] * desired_scales[2])
         relative_luma = (LUMA_WEIGHTS[0] * scales[0]) + (LUMA_WEIGHTS[1] * scales[1]) + (LUMA_WEIGHTS[2] * scales[2])
         spread = max(scales) - min(scales)
@@ -816,8 +784,6 @@ class WaylandGammaController:
             "gamma_size": str(state.info.gamma_size),
             "conflict": state.info.conflict or "none",
             "requested_rgb": f"R {values.red:.3f}, G {values.green:.3f}, B {values.blue:.3f}",
-            "requested_saturation": f"{values.saturation * 100.0:.1f}%",
-            "effective_saturation": f"{(max(0.0, min(2.0, values.saturation)) ** SATURATION_CURVE_STRENGTH) * 100.0:.1f}%",
             "requested_contrast": f"{values.contrast * 100.0:.1f}%",
             "requested_gamma": f"{values.gamma * 100.0:.1f}%",
             "derived_scales": f"R {desired_scales[0]:.3f}, G {desired_scales[1]:.3f}, B {desired_scales[2]:.3f}",
@@ -826,12 +792,8 @@ class WaylandGammaController:
             "requested_relative_brightness": f"{desired_luma * 100.0:.1f}%",
             "luma_compensation": f"x{compensation:.3f}",
             "color_spread": f"{spread * 100.0:.1f}%",
-            "tone_curve": "vcgt attenuation + saturation + gamma + contrast",
+            "tone_curve": "vcgt attenuation + gamma + contrast",
             "contrast_model": "midpoint linear contrast",
-            "saturation_model": (
-                "hybrid approximation: luma mix on channel scales + tone curve, "
-                f"s_adj = sat^{SATURATION_CURVE_STRENGTH:.2f}"
-            ),
             "black_point": "0.0% lift",
             "neutral": str(neutral),
             "expected_icc_path": expected_path or "<cleared>",
