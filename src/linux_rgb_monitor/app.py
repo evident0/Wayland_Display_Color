@@ -1,509 +1,485 @@
 from __future__ import annotations
 
 import signal
+import sys
+import time
 
 import gi
 
+gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
-gi.require_version("Gio", "2.0")
 
-from gi.repository import Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
+from . import __version__, autostart, gnome_saturation
+from .color import NEUTRAL_TOLERANCE
 from .config_store import ConfigStore
-from .models import RGBValues
+from .models import LIMITS, OutputInfo, RGBValues
 from .wayland_gamma import WaylandGammaController
 
-
 APP_ID = "com.linuxrgbmonitor.App"
-UI_MIN = -50.0
-UI_MAX = 0.0
-UI_STEP = 1.0
-CHANNEL_REDUCTION_MAX = 1.0
-CONTRAST_UI_MIN = -100.0
-CONTRAST_UI_MAX = 100.0
-CONTRAST_UI_STEP = 1.0
-GAMMA_UI_MIN = -100.0
-GAMMA_UI_MAX = 100.0
-GAMMA_UI_STEP = 1.0
+APP_NAME = "Display Color"
+APPLY_DELAY_MS = 120
+MONITOR_CHANGE_DELAY_MS = 1000
+LOGIN_WAIT_SECONDS = 20
+RGB_CHANNELS = ("red", "green", "blue")
+TONE_CHANNELS = ("contrast", "gamma", "saturation")
+BACKEND_NAMES = {
+    "gamma": "Wayland gamma control",
+    "mutter": "GNOME (Mutter)",
+    "icc": "KDE (ICC profile)",
+}
 
 
-class RGBApplication(Gtk.Application):
+def log_error(message: str) -> None:
+    print(f"linux-rgb-monitor: {message}", file=sys.stderr, flush=True)
+
+
+def slider_range(channel: str) -> tuple[int, int]:
+    # RGB channels can only be reduced, and not so far that the screen goes dark.
+    return (-50, 0) if channel in RGB_CHANNELS else (-100, 100)
+
+
+def factor_to_slider(channel: str, factor: float) -> int:
+    """Map a factor to slider units, where 0 is unchanged and +-100 are the limits."""
+    minimum, maximum = LIMITS[channel]
+    span = maximum - 1.0 if factor > 1.0 else 1.0 - minimum
+    lower, upper = slider_range(channel)
+    return max(lower, min(upper, round((factor - 1.0) / span * 100.0)))
+
+
+def slider_to_factor(channel: str, position: float) -> float:
+    minimum, maximum = LIMITS[channel]
+    span = maximum - 1.0 if position > 0 else 1.0 - minimum
+    return 1.0 + round(position) / 100.0 * span
+
+
+class OutputPanel:
+    """The preference groups that control a single monitor."""
+
+    def __init__(self, window: "MainWindow", info: OutputInfo, values: RGBValues) -> None:
+        self.window = window
+        self.controller = window.controller
+        self.name = info.name
+        self.adjustments: dict[str, Gtk.Adjustment] = {}
+        self.rows: dict[str, Gtk.Widget] = {}
+        self._labels = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+
+        details = info.description or " ".join(part for part in (info.make, info.model) if part)
+        backend = BACKEND_NAMES.get(info.backend, "No color control")
+        main = Adw.PreferencesGroup(
+            title=GLib.markup_escape_text(info.name),
+            description=GLib.markup_escape_text(" \u00b7 ".join(part for part in (details, backend) if part)),
+        )
+        self.reset_button = Gtk.Button(label="Reset", valign=Gtk.Align.CENTER, css_classes=["flat"])
+        self.reset_button.connect("clicked", lambda _button: window.reset_output(self.name))
+        main.set_header_suffix(self.reset_button)
+
+        if info.conflict:
+            main.add(Adw.ActionRow(title=GLib.markup_escape_text(info.conflict), css_classes=["error"]))
+        for channel in RGB_CHANNELS:
+            main.add(self._slider_row(channel, values))
+
+        tone = Adw.PreferencesGroup(
+            description="Avoid lowering red, green and blue together: the screen can become hard to see."
+        )
+        for channel in TONE_CHANNELS:
+            tone.add(self._slider_row(channel, values))
+        self._add_saturation_status(tone)
+
+        self.details_label = Gtk.Label(
+            xalign=0,
+            wrap=True,
+            selectable=True,
+            css_classes=["monospace", "caption"],
+            margin_top=12,
+            margin_bottom=12,
+            margin_start=12,
+            margin_end=12,
+        )
+        details_row = Adw.ExpanderRow(title="Technical Details")
+        details_row.add_row(Gtk.ListBoxRow(child=self.details_label, activatable=False))
+        tone.add(details_row)
+
+        self.groups = (main, tone)
+        self.refresh_details()
+
+    def set_active(self, active: bool) -> None:
+        saturation_ready = not self.controller.saturation_unavailable_reason(self.name)
+        for channel, row in self.rows.items():
+            row.set_sensitive(active and (channel != "saturation" or saturation_ready))
+        self.reset_button.set_sensitive(active)
+
+    def _slider_row(self, channel: str, values: RGBValues) -> Gtk.Widget:
+        lower, upper = slider_range(channel)
+        # The slider and the number field share one adjustment, so they never disagree.
+        adjustment = Gtk.Adjustment(
+            lower=lower,
+            upper=upper,
+            step_increment=1,
+            page_increment=5,
+            value=factor_to_slider(channel, getattr(values, channel)),
+        )
+        adjustment.connect("value-changed", lambda _adjustment: self.window.on_values_changed(self.name))
+        self.adjustments[channel] = adjustment
+
+        title = channel.capitalize()
+        label = Gtk.Label(label=title, xalign=0)
+        self._labels.add_widget(label)
+        scale = Gtk.Scale(adjustment=adjustment, hexpand=True, draw_value=False, round_digits=0)
+        if lower < 0 < upper:
+            scale.add_mark(0, Gtk.PositionType.BOTTOM, None)
+            scale.set_has_origin(False)
+        spin = Gtk.SpinButton(adjustment=adjustment, digits=0, numeric=True, valign=Gtk.Align.CENTER, width_chars=4)
+        for widget in (scale, spin):
+            widget.update_property([Gtk.AccessibleProperty.LABEL], [title])
+
+        box = Gtk.Box(spacing=12, margin_top=8, margin_bottom=8, margin_start=12, margin_end=12)
+        for widget in (label, scale, spin):
+            box.append(widget)
+        row = Adw.PreferencesRow(title=title, child=box, activatable=False, focusable=False)
+        self.rows[channel] = row
+        return row
+
+    def _add_saturation_status(self, group: Adw.PreferencesGroup) -> None:
+        reason = self.controller.saturation_unavailable_reason(self.name)
+        action = self.controller.extension_action(self.name)
+        if not reason and not action:
+            return
+        row = Adw.ActionRow(
+            title="Saturation" if reason else "GNOME Extension Update",
+            subtitle=reason or "A new version of the saturation extension is available",
+        )
+        if action:
+            button = Gtk.Button(label=action.capitalize(), valign=Gtk.Align.CENTER, css_classes=["suggested-action"])
+            button.connect("clicked", lambda _button: self.window.install_extension())
+            row.add_suffix(button)
+        group.add(row)
+
+    def values(self) -> RGBValues:
+        return RGBValues(
+            **{channel: slider_to_factor(channel, item.get_value()) for channel, item in self.adjustments.items()}
+        )
+
+    def set_values(self, values: RGBValues) -> None:
+        for channel, adjustment in self.adjustments.items():
+            adjustment.set_value(factor_to_slider(channel, getattr(values, channel)))
+
+    def refresh_details(self) -> None:
+        snapshot = self.controller.get_debug_snapshot(self.name, self.values())
+        self.details_label.set_label("\n".join(f"{key}: {value}" for key, value in snapshot.items()))
+
+
+class MainWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application, config: ConfigStore, controller: WaylandGammaController) -> None:
+        super().__init__(application=app, title=APP_NAME, default_width=640, default_height=760)
+        self.set_size_request(360, 300)
+        self.config = config
+        self.controller = controller
+        # Outputs without color control also get a panel, which explains why.
+        self.panels: dict[str, OutputPanel] = {}
+        self._changed: set[str] = set()
+        self._apply_id = 0
+        self._monitors_id = 0
+        self._watch_id = 0
+
+        menu = Gio.Menu()
+        menu.append(f"About {APP_NAME}", "app.about")
+        header = Adw.HeaderBar()
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="Main Menu"))
+
+        self.banner = Adw.Banner()
+        self.page_holder = Adw.Bin(vexpand=True)
+        view = Adw.ToolbarView(content=self.page_holder)
+        view.add_top_bar(header)
+        view.add_top_bar(self.banner)
+        self.toasts = Adw.ToastOverlay(child=view)
+        self.set_content(self.toasts)
+
+        self._gdk_monitors = Gdk.Display.get_default().get_monitors()
+        self._monitors_handler = self._gdk_monitors.connect("items-changed", self._on_monitors_changed)
+        self.connect("close-request", self._on_close_request)
+        self.reload()
+
+    # Building the page
+
+    def reload(self) -> None:
+        """Reconnect, rebuild every monitor panel and apply the saved settings."""
+        self.flush()
+        self._stop_watch()
+        self.controller.connect()
+        fd = self.controller.get_fd()
+        if fd is not None:
+            conditions = GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR
+            self._watch_id = GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, fd, conditions, self._on_wayland_event)
+        self._build_page()
+        for info in self.controller.list_outputs():
+            if info.conflict:
+                log_error(f"{info.name}: {info.conflict}")
+        self.show_errors(self._apply(self._supported()) if self.config.get_enabled() else [])
+
+    def _supported(self) -> list[str]:
+        return [info.name for info in self.controller.list_outputs() if info.supported]
+
+    def _build_page(self) -> None:
+        self.panels = {
+            info.name: OutputPanel(self, info, self.config.get_output_values(info.name))
+            for info in self.controller.list_outputs()
+        }
+        if not self.panels:
+            self.page_holder.set_child(
+                Adw.StatusPage(
+                    icon_name="video-display-symbolic",
+                    title="No Monitors Found",
+                    description=GLib.markup_escape_text(self.controller.error_message),
+                )
+            )
+            return
+
+        general = Adw.PreferencesGroup()
+        enabled = Adw.SwitchRow(
+            title="Color Adjustments",
+            subtitle="Turn off to see the original colors",
+            active=self.config.get_enabled(),
+        )
+        enabled.connect("notify::active", self._on_enabled_toggled)
+        general.add(enabled)
+        if any(info.backend == "mutter" for info in self.controller.list_outputs()):
+            login = Adw.SwitchRow(
+                title="Apply at Login",
+                subtitle="GNOME forgets color adjustments when you log out",
+                active=autostart.is_enabled(),
+            )
+            login.connect("notify::active", self._on_autostart_toggled)
+            general.add(login)
+
+        page = Adw.PreferencesPage()
+        page.add(general)
+        for panel in self.panels.values():
+            for group in panel.groups:
+                page.add(group)
+        self.page_holder.set_child(page)
+        self._update_sensitivity()
+
+    def _update_sensitivity(self) -> None:
+        enabled = self.config.get_enabled()
+        supported = self._supported()
+        for name, panel in self.panels.items():
+            panel.set_active(enabled and name in supported)
+
+    def show_errors(self, errors: list[str]) -> None:
+        for error in errors:
+            log_error(error)
+        messages = [self.controller.error_message, *errors]
+        text = "\n".join(message for message in messages if message)
+        self.banner.set_title(text)
+        self.banner.set_revealed(bool(text))
+
+    # Applying values
+
+    def on_values_changed(self, name: str) -> None:
+        self._changed.add(name)
+        if self._apply_id:
+            GLib.source_remove(self._apply_id)
+        self._apply_id = GLib.timeout_add(APPLY_DELAY_MS, self._on_apply_timeout)
+
+    def _on_apply_timeout(self) -> bool:
+        self._apply_id = 0
+        self.flush()
+        return GLib.SOURCE_REMOVE
+
+    def flush(self) -> None:
+        """Save and apply slider changes that are still waiting for the timeout."""
+        if self._apply_id:
+            GLib.source_remove(self._apply_id)
+            self._apply_id = 0
+        changed = [name for name in self._changed if name in self.panels]
+        self._changed.clear()
+        if not changed:
+            return
+        errors = self._save(changed)
+        if self.config.get_enabled():
+            errors += self._apply(changed)
+        self.show_errors(errors)
+
+    def _save(self, names) -> list[str]:
+        try:
+            for name in names:
+                self.config.set_output_values(name, self.panels[name].values())
+        except OSError as exc:
+            return [f"Could not save settings: {exc}"]
+        return []
+
+    def _apply(self, names) -> list[str]:
+        errors = self.controller.apply_all({name: self.panels[name].values() for name in names})
+        for name in names:
+            self.panels[name].refresh_details()
+        return errors
+
+    def reset_output(self, name: str) -> None:
+        self.panels[name].set_values(RGBValues())
+        self._changed.add(name)
+        self.flush()
+
+    # Event handlers
+
+    def _on_enabled_toggled(self, row: Adw.SwitchRow, _pspec: object) -> None:
+        self.flush()
+        errors: list[str] = []
+        try:
+            self.config.set_enabled(row.get_active())
+        except OSError as exc:
+            errors.append(f"Could not save settings: {exc}")
+        if row.get_active():
+            errors += self._apply(self._supported())
+        else:
+            errors += self.controller.apply_all({name: RGBValues() for name in self._supported()})
+        self._update_sensitivity()
+        self.show_errors(errors)
+
+    def _on_autostart_toggled(self, row: Adw.SwitchRow, _pspec: object) -> None:
+        try:
+            autostart.set_enabled(row.get_active())
+        except OSError as exc:
+            self.show_errors([f"Could not change the login setting: {exc}"])
+
+    def install_extension(self) -> None:
+        errors: list[str] = []
+        try:
+            gnome_saturation.install()
+            self.toasts.add_toast(Adw.Toast(title="Extension installed. Log out and back in to finish."))
+        except RuntimeError as exc:
+            errors.append(str(exc))
+        self.flush()
+        self._build_page()
+        self.show_errors(errors)
+
+    def _on_monitors_changed(self, *_args: object) -> None:
+        # Wait for the compositor to settle; docking emits several changes in a row.
+        if self._monitors_id:
+            GLib.source_remove(self._monitors_id)
+        self._monitors_id = GLib.timeout_add(MONITOR_CHANGE_DELAY_MS, self._on_monitors_settled)
+
+    def _on_monitors_settled(self) -> bool:
+        self._monitors_id = 0
+        self.reload()
+        return GLib.SOURCE_REMOVE
+
+    def _on_wayland_event(self, _fd: int, _condition: GLib.IOCondition, *_data: object) -> bool:
+        before = [info.conflict for info in self.controller.list_outputs()]
+        try:
+            self.controller.dispatch()
+        except Exception as exc:
+            self._watch_id = 0
+            self.show_errors([f"Lost the Wayland connection: {exc}"])
+            return GLib.SOURCE_REMOVE
+        if [info.conflict for info in self.controller.list_outputs()] != before:
+            self._build_page()
+        return GLib.SOURCE_CONTINUE
+
+    def _stop_watch(self) -> None:
+        if self._watch_id:
+            GLib.source_remove(self._watch_id)
+            self._watch_id = 0
+
+    def _on_close_request(self, _window: Gtk.Window) -> bool:
+        self.flush()
+        self._stop_watch()
+        if self._monitors_id:
+            GLib.source_remove(self._monitors_id)
+            self._monitors_id = 0
+        self._gdk_monitors.disconnect(self._monitors_handler)
+        self.controller.shutdown()
+        return False
+
+
+class DisplayColorApplication(Adw.Application):
     def __init__(self) -> None:
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
-        self.window: Gtk.ApplicationWindow | None = None
-        self.banner_label: Gtk.Label | None = None
-        self.output_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        self.output_rows: dict[str, dict[str, dict[str, object]]] = {}
-        self.output_debug_labels: dict[str, Gtk.Label] = {}
+        super().__init__(application_id=APP_ID)
+        GLib.set_application_name(APP_NAME)
 
-        self.config = ConfigStore()
-        self.gamma = WaylandGammaController()
-
-        self._poll_id = 0
-        self._debounce_id = 0
-        self._syncing_controls = False
-
-    @staticmethod
-    def _multiplier_to_ui_value(multiplier: float) -> float:
-        value = max(0.0, min(1.0, float(multiplier)))
-        ui = -((1.0 - value) / CHANNEL_REDUCTION_MAX) * 100.0
-        return max(UI_MIN, min(UI_MAX, round(ui)))
-
-    @staticmethod
-    def _ui_value_to_multiplier(ui_value: float) -> float:
-        value = float(ui_value)
-        multiplier = 1.0 - (((-value) / 100.0) * CHANNEL_REDUCTION_MAX)
-        return max(0.0, min(1.0, multiplier))
-
-    @staticmethod
-    def _factor_to_centered_ui(value: float, minimum: float, maximum: float) -> float:
-        current = max(minimum, min(maximum, float(value)))
-        if current >= 1.0:
-            span = maximum - 1.0
-            if span <= 0.0:
-                return 0.0
-            ui = ((current - 1.0) / span) * 100.0
-        else:
-            span = 1.0 - minimum
-            if span <= 0.0:
-                return 0.0
-            ui = -((1.0 - current) / span) * 100.0
-        return max(-100.0, min(100.0, round(ui)))
-
-    @staticmethod
-    def _centered_ui_to_factor(ui_value: float, minimum: float, maximum: float) -> float:
-        value = max(-100.0, min(100.0, float(ui_value)))
-        if value >= 0.0:
-            factor = 1.0 + ((value / 100.0) * (maximum - 1.0))
-        else:
-            factor = 1.0 - (((-value) / 100.0) * (1.0 - minimum))
-        return max(minimum, min(maximum, factor))
-
-    @staticmethod
-    def _contrast_to_ui_value(contrast: float) -> float:
-        return RGBApplication._factor_to_centered_ui(contrast, 0.5, 2.0)
-
-    @staticmethod
-    def _ui_value_to_contrast(ui_value: float) -> float:
-        return RGBApplication._centered_ui_to_factor(ui_value, 0.5, 2.0)
-
-    @staticmethod
-    def _gamma_to_ui_value(gamma: float) -> float:
-        return RGBApplication._factor_to_centered_ui(gamma, 0.5, 2.5)
-
-    @staticmethod
-    def _ui_value_to_gamma(ui_value: float) -> float:
-        return RGBApplication._centered_ui_to_factor(ui_value, 0.5, 2.5)
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        for name, handler, shortcut in (
+            ("about", self._on_about, None),
+            ("quit", self._on_quit, "<Control>q"),
+        ):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", handler)
+            self.add_action(action)
+            if shortcut:
+                self.set_accels_for_action(f"app.{name}", [shortcut])
+        for signal_number in (signal.SIGINT, signal.SIGTERM):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal_number, self._on_quit)
 
     def do_activate(self) -> None:
-        if self.window is None:
-            self.window = Gtk.ApplicationWindow(application=self)
-            self.window.set_title("Linux RGB Monitor")
-            self.window.set_default_size(920, 650)
-            self.window.connect("close-request", self._on_close_request)
-            self.window.set_child(self._build_ui())
+        window = self.get_active_window() or MainWindow(self, ConfigStore(), WaylandGammaController())
+        window.present()
 
-        self._start_backends()
-        self._rebuild_outputs_ui()
-        self.window.present()
+    def _on_quit(self, *_args: object) -> bool:
+        for window in self.get_windows():
+            window.close()
+        return GLib.SOURCE_CONTINUE
 
-    def _build_ui(self) -> Gtk.Widget:
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        root.set_margin_top(12)
-        root.set_margin_bottom(12)
-        root.set_margin_start(12)
-        root.set_margin_end(12)
+    def _on_about(self, *_args: object) -> None:
+        Adw.AboutDialog(
+            application_name=APP_NAME,
+            application_icon="video-display",
+            version=__version__,
+            comments="Per-monitor color adjustments for Wayland",
+            website="https://github.com/evident0/Wayland_Display_Color",
+        ).present(self.get_active_window())
 
-        self.banner_label = Gtk.Label(xalign=0)
-        self.banner_label.set_wrap(True)
-        self.banner_label.set_selectable(False)
-        root.append(self.banner_label)
 
-        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        root.append(controls)
+def apply_saved_settings() -> int:
+    """Apply the saved settings without a window, for login and terminal use."""
+    config = ConfigStore()
+    if not config.get_enabled():
+        print("Color adjustments are turned off; nothing to apply.")
+        return 0
 
-        enabled_switch = Gtk.Switch(active=self.config.get_enabled())
-        enabled_switch.connect("notify::active", self._on_enabled_toggled)
-        enabled_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        enabled_row.append(Gtk.Label(label="Enabled", xalign=0))
-        enabled_row.append(enabled_switch)
-        controls.append(enabled_row)
+    controller = WaylandGammaController()
+    try:
+        controller.connect()
+        outputs = []
+        for info in controller.list_outputs():
+            if info.supported:
+                outputs.append(info)
+            else:
+                log_error(f"{info.name}: {info.conflict}")
+        values = {info.name: config.get_output_values(info.name) for info in outputs}
+        if any(info.backend == "gamma" for info in outputs):
+            log_error("This compositor drops color adjustments when the app exits; keep the window open instead.")
+            return 1
 
-        scroller = Gtk.ScrolledWindow()
-        scroller.set_vexpand(True)
-        scroller.set_child(self.output_list)
-        root.append(scroller)
+        # At login GNOME Shell may still be loading its extensions.
+        needs_extension = any(
+            info.backend == "mutter" and abs(values[info.name].saturation - 1.0) >= NEUTRAL_TOLERANCE
+            for info in outputs
+        )
+        if needs_extension and gnome_saturation.is_installed():
+            deadline = time.monotonic() + LOGIN_WAIT_SECONDS
+            while not controller.mutter.refresh_saturation_support() and time.monotonic() < deadline:
+                time.sleep(0.5)
 
-        return root
-
-    def _start_backends(self) -> None:
-        self.gamma.connect()
-
-        if self._poll_id == 0:
-            self._poll_id = GLib.timeout_add(100, self._on_poll_wayland)
-
-        self._update_banner()
-
-    def _on_poll_wayland(self) -> bool:
-        self.gamma.poll()
-        return True
-
-    def _update_banner(self) -> None:
-        if self.banner_label is None:
-            return
-
-        messages: list[str] = []
-        if self.gamma.error_message:
-            messages.append(self.gamma.error_message)
-
-        conflict_outputs = [info.name for info in self.gamma.list_outputs() if info.conflict]
-        if conflict_outputs:
-            messages.append("Conflicted outputs: " + ", ".join(conflict_outputs))
-
-        if messages:
-            self.banner_label.set_label(" | ".join(messages))
-            self.banner_label.set_visible(True)
-        else:
-            self.banner_label.set_label("Ready")
-            self.banner_label.set_visible(True)
-
-    def _clear_box(self, box: Gtk.Box) -> None:
-        child = box.get_first_child()
-        while child is not None:
-            next_child = child.get_next_sibling()
-            box.remove(child)
-            child = next_child
-
-    def _rebuild_outputs_ui(self) -> None:
-        self._clear_box(self.output_list)
-        self.output_rows.clear()
-        self.output_debug_labels.clear()
-
-        outputs = self.gamma.list_outputs()
-        if not outputs:
-            self.output_list.append(Gtk.Label(label="No outputs found.", xalign=0))
-            self._update_banner()
-            return
-
-        for output in outputs:
-            output_key = output.name
-            saved = self.config.get_output_values(output_key)
-
-            frame = Gtk.Frame(label=output.name)
-            frame_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            frame_box.set_margin_top(8)
-            frame_box.set_margin_bottom(8)
-            frame_box.set_margin_start(8)
-            frame_box.set_margin_end(8)
-
-            desc_parts = [part for part in [output.description, output.make, output.model] if part]
-            desc = " - ".join(desc_parts) if desc_parts else "No output metadata"
-            frame_box.append(Gtk.Label(label=desc, xalign=0))
-
-            backend_text = {
-                "gamma": "Backend: Wayland gamma",
-                "mutter": "Backend: Mutter DisplayConfig fallback",
-                "ddc": "Backend: ddcutil DDC/CI fallback",
-                "icc": "Backend: KScreen ICC fallback",
-                "colord": "Backend: colord ICC fallback",
-            }.get(output.backend, "Backend: unavailable")
-            frame_box.append(Gtk.Label(label=backend_text, xalign=0))
-
-            if output.conflict:
-                warning = Gtk.Label(label=f"Warning: {output.conflict}", xalign=0)
-                warning.add_css_class("error")
-                frame_box.append(warning)
-
-            safety_warning = Gtk.Label(
-                label=(
-                    "Warning: Do not reduce all RGB sliders too far at once. "
-                    "You may make the screen difficult to see."
-                ),
-                xalign=0,
-            )
-            safety_warning.set_wrap(True)
-            frame_box.append(safety_warning)
-
-            sliders: dict[str, dict[str, object]] = {}
-            for channel, value in (("Red", saved.red), ("Green", saved.green), ("Blue", saved.blue)):
-                channel_key = channel.lower()
-                ui_value = self._multiplier_to_ui_value(value)
-
-                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                row.append(Gtk.Label(label=channel, xalign=0))
-
-                adjustment = Gtk.Adjustment(value=ui_value, lower=UI_MIN, upper=UI_MAX, step_increment=UI_STEP)
-                spin = Gtk.SpinButton(adjustment=adjustment, climb_rate=1.0, digits=0)
-                spin.set_numeric(True)
-                spin.set_width_chars(7)
-                spin.connect("value-changed", self._on_channel_spin_changed, output_key, channel_key)
-                row.append(spin)
-
-                scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, UI_MIN, UI_MAX, UI_STEP)
-                scale.set_hexpand(True)
-                scale.set_digits(0)
-                scale.set_value(ui_value)
-                scale.connect("value-changed", self._on_channel_scale_changed, output_key, channel_key)
-                row.append(scale)
-                frame_box.append(row)
-                sliders[channel_key] = {"scale": scale, "spin": spin}
-
-            contrast_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            contrast_row.append(Gtk.Label(label="Contrast", xalign=0))
-            contrast_ui = self._contrast_to_ui_value(saved.contrast)
-            contrast_adjustment = Gtk.Adjustment(
-                value=contrast_ui,
-                lower=CONTRAST_UI_MIN,
-                upper=CONTRAST_UI_MAX,
-                step_increment=CONTRAST_UI_STEP,
-            )
-            contrast_spin = Gtk.SpinButton(adjustment=contrast_adjustment, climb_rate=1.0, digits=0)
-            contrast_spin.set_numeric(True)
-            contrast_spin.set_width_chars(7)
-            contrast_spin.connect("value-changed", self._on_channel_spin_changed, output_key, "contrast")
-            contrast_row.append(contrast_spin)
-
-            contrast_scale = Gtk.Scale.new_with_range(
-                Gtk.Orientation.HORIZONTAL,
-                CONTRAST_UI_MIN,
-                CONTRAST_UI_MAX,
-                CONTRAST_UI_STEP,
-            )
-            contrast_scale.set_hexpand(True)
-            contrast_scale.set_digits(0)
-            contrast_scale.set_value(contrast_ui)
-            contrast_scale.connect("value-changed", self._on_channel_scale_changed, output_key, "contrast")
-            contrast_row.append(contrast_scale)
-            frame_box.append(contrast_row)
-            sliders["contrast"] = {"scale": contrast_scale, "spin": contrast_spin}
-
-            gamma_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            gamma_row.append(Gtk.Label(label="Gamma", xalign=0))
-            gamma_ui = self._gamma_to_ui_value(saved.gamma)
-            gamma_adjustment = Gtk.Adjustment(
-                value=gamma_ui,
-                lower=GAMMA_UI_MIN,
-                upper=GAMMA_UI_MAX,
-                step_increment=GAMMA_UI_STEP,
-            )
-            gamma_spin = Gtk.SpinButton(adjustment=gamma_adjustment, climb_rate=1.0, digits=0)
-            gamma_spin.set_numeric(True)
-            gamma_spin.set_width_chars(7)
-            gamma_spin.connect("value-changed", self._on_channel_spin_changed, output_key, "gamma")
-            gamma_row.append(gamma_spin)
-
-            gamma_scale = Gtk.Scale.new_with_range(
-                Gtk.Orientation.HORIZONTAL,
-                GAMMA_UI_MIN,
-                GAMMA_UI_MAX,
-                GAMMA_UI_STEP,
-            )
-            gamma_scale.set_hexpand(True)
-            gamma_scale.set_digits(0)
-            gamma_scale.set_value(gamma_ui)
-            gamma_scale.connect("value-changed", self._on_channel_scale_changed, output_key, "gamma")
-            gamma_row.append(gamma_scale)
-            frame_box.append(gamma_row)
-            sliders["gamma"] = {"scale": gamma_scale, "spin": gamma_spin}
-
-            button_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            reset_btn = Gtk.Button(label="Reset")
-            reset_btn.connect("clicked", self._on_reset_single_clicked, output_key)
-            button_row.append(reset_btn)
-            frame_box.append(button_row)
-
-            debug_frame = Gtk.Expander(label="Debug")
-            debug_frame.set_expanded(False)
-            debug_label = Gtk.Label(xalign=0)
-            debug_label.set_wrap(True)
-            debug_label.set_selectable(True)
-            debug_label.add_css_class("monospace")
-            debug_frame.set_child(debug_label)
-            frame_box.append(debug_frame)
-
-            frame.set_child(frame_box)
-            self.output_list.append(frame)
-            self.output_rows[output_key] = sliders
-            self.output_debug_labels[output_key] = debug_label
-            self._update_output_debug(output_key)
-
-        self._update_banner()
-
-    def _collect_values(self, output_key: str) -> RGBValues:
-        row = self.output_rows[output_key]
-        return RGBValues(
-            red=self._ui_value_to_multiplier(row["red"]["spin"].get_value()),
-            green=self._ui_value_to_multiplier(row["green"]["spin"].get_value()),
-            blue=self._ui_value_to_multiplier(row["blue"]["spin"].get_value()),
-            contrast=self._ui_value_to_contrast(row["contrast"]["spin"].get_value()),
-            gamma=self._ui_value_to_gamma(row["gamma"]["spin"].get_value()),
-        ).clamp()
-
-    def _all_values(self) -> dict[str, RGBValues]:
-        return {key: self._collect_values(key) for key in self.output_rows}
-
-    def _schedule_apply_all(self) -> None:
-        if self._debounce_id != 0:
-            GLib.source_remove(self._debounce_id)
-        self._debounce_id = GLib.timeout_add(120, self._debounced_apply)
-
-    def _cancel_debounce(self) -> None:
-        if self._debounce_id != 0:
-            GLib.source_remove(self._debounce_id)
-            self._debounce_id = 0
-
-    def _debounced_apply(self) -> bool:
-        self._debounce_id = 0
-        all_values = self._all_values()
-        for output_key, values in all_values.items():
-            self.config.set_output_values(output_key, values)
-
-        if not self.config.get_enabled():
-            return False
-
-        errors = self.gamma.apply_all(all_values)
-        for output_key in self.output_rows:
-            self._update_output_debug(output_key)
-
-        if errors:
-            self._update_banner()
-        return False
-
-    def _on_channel_scale_changed(self, scale: Gtk.Scale, output_key: str, channel: str) -> None:
-        _ = output_key
-        if self._syncing_controls:
-            return
-        spin: Gtk.SpinButton = self.output_rows[output_key][channel]["spin"]  # type: ignore[assignment]
-        value = scale.get_value()
-        if abs(spin.get_value() - value) > 0.001:
-            self._syncing_controls = True
-            spin.set_value(value)
-            self._syncing_controls = False
-        self._schedule_apply_all()
-        self._update_output_debug(output_key)
-
-    def _on_channel_spin_changed(self, spin: Gtk.SpinButton, output_key: str, channel: str) -> None:
-        _ = output_key
-        if self._syncing_controls:
-            return
-        scale: Gtk.Scale = self.output_rows[output_key][channel]["scale"]  # type: ignore[assignment]
-        value = spin.get_value()
-        if abs(scale.get_value() - value) > 0.001:
-            self._syncing_controls = True
-            scale.set_value(value)
-            self._syncing_controls = False
-        self._schedule_apply_all()
-        self._update_output_debug(output_key)
-
-    def _set_output_ui_values(self, output_key: str, values: RGBValues) -> None:
-        row = self.output_rows.get(output_key)
-        if row is None:
-            return
-        self._syncing_controls = True
-        try:
-            for channel, multiplier in (("red", values.red), ("green", values.green), ("blue", values.blue)):
-                ui_value = self._multiplier_to_ui_value(multiplier)
-                scale: Gtk.Scale = row[channel]["scale"]  # type: ignore[assignment]
-                spin: Gtk.SpinButton = row[channel]["spin"]  # type: ignore[assignment]
-                scale.set_value(ui_value)
-                spin.set_value(ui_value)
-            contrast_ui = self._contrast_to_ui_value(values.contrast)
-            contrast_scale: Gtk.Scale = row["contrast"]["scale"]  # type: ignore[assignment]
-            contrast_spin: Gtk.SpinButton = row["contrast"]["spin"]  # type: ignore[assignment]
-            contrast_scale.set_value(contrast_ui)
-            contrast_spin.set_value(contrast_ui)
-            gamma_ui = self._gamma_to_ui_value(values.gamma)
-            gamma_scale: Gtk.Scale = row["gamma"]["scale"]  # type: ignore[assignment]
-            gamma_spin: Gtk.SpinButton = row["gamma"]["spin"]  # type: ignore[assignment]
-            gamma_scale.set_value(gamma_ui)
-            gamma_spin.set_value(gamma_ui)
-        finally:
-            self._syncing_controls = False
-        self._update_output_debug(output_key)
-
-    def _update_output_debug(self, output_key: str) -> None:
-        label = self.output_debug_labels.get(output_key)
-        if label is None or output_key not in self.output_rows:
-            return
-        values = self._collect_values(output_key)
-        snapshot = self.gamma.get_debug_snapshot(output_key, values)
-        order = [
-            "output",
-            "backend",
-            "supported",
-            "gamma_size",
-            "conflict",
-            "requested_rgb",
-            "requested_contrast",
-            "requested_gamma",
-            "derived_scales",
-            "profile_scales",
-            "relative_brightness",
-            "requested_relative_brightness",
-            "color_spread",
-            "tone_curve",
-            "contrast_model",
-            "black_point",
-            "neutral",
-            "expected_icc_path",
-            "last_applied_icc_path",
-        ]
-        lines: list[str] = []
-        for key in order:
-            if key in snapshot:
-                lines.append(f"{key}: {snapshot[key]}")
-        for key, value in snapshot.items():
-            if key not in order:
-                lines.append(f"{key}: {value}")
-        label.set_label("\n".join(lines))
-
-    def _on_reset_single_clicked(self, _button: Gtk.Button, output_key: str) -> None:
-        self._cancel_debounce()
-        self._set_output_ui_values(output_key, RGBValues())
-        ok, message = self.gamma.reset_output(output_key)
-        if not ok and message and self.banner_label is not None:
-            self.banner_label.set_label(message)
-        if self.gamma.backend_requires_neutral_profile(output_key):
-            self.config.set_output_values(output_key, RGBValues())
-        else:
-            self.config.set_output_values(output_key, RGBValues(red=1.0, green=1.0, blue=1.0))
-        self._update_output_debug(output_key)
-        self._update_banner()
-
-    def _on_enabled_toggled(self, switch: Gtk.Switch, _pspec: object) -> None:
-        self._cancel_debounce()
-        enabled = switch.get_active()
-        self.config.set_enabled(enabled)
-        if not enabled:
-            self.gamma.reset_all()
-        else:
-            self.gamma.apply_all(self._all_values())
-        for output_key in self.output_rows:
-            self._update_output_debug(output_key)
-        self._update_banner()
-
-    def _on_close_request(self, _window: Gtk.ApplicationWindow) -> bool:
-        self._shutdown()
-        return False
-
-    def do_shutdown(self) -> None:
-        self._shutdown()
-        Gtk.Application.do_shutdown(self)
-
-    def _shutdown(self) -> None:
-        self._cancel_debounce()
-        if self._poll_id != 0:
-            GLib.source_remove(self._poll_id)
-            self._poll_id = 0
-        self.gamma.shutdown()
+        errors = controller.apply_all(values)
+        if needs_extension and not controller.mutter.supports_saturation:
+            errors.append("Saturation was not applied: the GNOME extension is not running")
+        if controller.error_message:
+            errors.insert(0, controller.error_message)
+        elif not outputs:
+            errors.append("No monitor with color control was found")
+        for error in errors:
+            log_error(error)
+        if not errors:
+            print(f"Applied saved colors to: {', '.join(values)}")
+        return 1 if errors else 0
+    finally:
+        controller.shutdown()
 
 
 def main() -> int:
-    app = RGBApplication()
-
-    def _signal_handler(_sig: int, _frame: object) -> None:
-        app.quit()
-
-    signal.signal(signal.SIGINT, _signal_handler)
-    signal.signal(signal.SIGTERM, _signal_handler)
-    return app.run(None)
+    if "--apply" in sys.argv[1:]:
+        return apply_saved_settings()
+    return DisplayColorApplication().run(sys.argv)

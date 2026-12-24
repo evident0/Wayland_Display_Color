@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-rgb-monitor"
-version = "0.1.0"
-description = "GTK4 Wayland RGB monitor control for KDE Plasma"
+version = "1.0.0"
+description = "Per-monitor color adjustments for GNOME and KDE Plasma on Wayland"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -21,3 +21,6 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+linux_rgb_monitor = ["gnome_extension/*"]

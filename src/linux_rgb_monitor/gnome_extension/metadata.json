@@ -1,0 +1,8 @@
+{
+  "uuid": "display-color-saturation@linuxrgbmonitor.com",
+  "name": "Display Color Saturation",
+  "description": "Per-monitor saturation, controlled by the Display Color app.",
+  "shell-version": ["51"],
+  "version-name": "1",
+  "url": "https://github.com/evident0/DisplayColor"
+}

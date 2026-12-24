@@ -1,33 +1,47 @@
-from dataclasses import dataclass
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, fields
+
+LIMITS = {
+    "red": (0.0, 1.0),
+    "green": (0.0, 1.0),
+    "blue": (0.0, 1.0),
+    "contrast": (0.5, 2.0),
+    "gamma": (0.5, 2.5),
+    "saturation": (0.0, 2.0),
+}
 
 
-@dataclass
+@dataclass(frozen=True)
 class RGBValues:
+    """Adjustment factors, always within LIMITS; 1.0 means unchanged."""
+
     red: float = 1.0
     green: float = 1.0
     blue: float = 1.0
     contrast: float = 1.0
     gamma: float = 1.0
+    saturation: float = 1.0
 
-    def clamp(self) -> "RGBValues":
-        self.red = max(0.0, min(1.0, float(self.red)))
-        self.green = max(0.0, min(1.0, float(self.green)))
-        self.blue = max(0.0, min(1.0, float(self.blue)))
-        self.contrast = max(0.5, min(2.0, float(self.contrast)))
-        self.gamma = max(0.5, min(2.5, float(self.gamma)))
-        return self
+    def __post_init__(self) -> None:
+        for field in fields(self):
+            minimum, maximum = LIMITS[field.name]
+            value = float(getattr(self, field.name))
+            value = max(minimum, min(maximum, value)) if math.isfinite(value) else 1.0
+            object.__setattr__(self, field.name, value)
 
 
 @dataclass
 class OutputInfo:
-    wl_name: int
     name: str
-    description: str
-    make: str
-    model: str
-    version: int
+    description: str = ""
+    make: str = ""
+    model: str = ""
     gamma_size: int = 0
-    supported: bool = False
-    conflict: str = ""
     backend: str = "none"
-    output_id: int | None = None
+    conflict: str = ""
+
+    @property
+    def supported(self) -> bool:
+        return self.backend != "none" and not self.conflict

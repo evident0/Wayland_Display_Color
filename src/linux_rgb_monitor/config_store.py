@@ -1,31 +1,31 @@
 from __future__ import annotations
 
 import json
+import sys
+from dataclasses import asdict
 from pathlib import Path
 
-from .models import RGBValues
+from .models import LIMITS, RGBValues
 
 
 class ConfigStore:
     def __init__(self, path: Path | None = None) -> None:
-        if path is None:
-            path = Path.home() / ".config" / "linux-rgb-monitor" / "config.json"
-        self.path = path
-        self.data = {
-            "enabled": True,
-            "outputs": {},
-        }
-        self.load()
+        self.path = path or Path.home() / ".config" / "linux-rgb-monitor" / "config.json"
+        self.data: dict = {"enabled": True, "outputs": {}}
+        self._load()
 
-    def load(self) -> None:
-        if not self.path.exists():
-            return
+    def _load(self) -> None:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self.data.update(raw)
-        except (OSError, json.JSONDecodeError):
-            pass
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            print(f"linux-rgb-monitor: ignoring unreadable config {self.path}: {exc}", file=sys.stderr)
+            return
+        if isinstance(raw, dict):
+            self.data.update(raw)
+        if not isinstance(self.data["outputs"], dict):
+            self.data["outputs"] = {}
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -34,31 +34,18 @@ class ConfigStore:
         temp_path.replace(self.path)
 
     def get_enabled(self) -> bool:
-        return bool(self.data.get("enabled", True))
+        return bool(self.data["enabled"])
 
     def set_enabled(self, enabled: bool) -> None:
         self.data["enabled"] = bool(enabled)
         self.save()
 
-    def get_output_values(self, output_key: str) -> RGBValues:
-        outputs = self.data.setdefault("outputs", {})
-        raw = outputs.get(output_key, {})
-        return RGBValues(
-            red=float(raw.get("red", 1.0)),
-            green=float(raw.get("green", 1.0)),
-            blue=float(raw.get("blue", 1.0)),
-            contrast=float(raw.get("contrast", 1.0)),
-            gamma=float(raw.get("gamma", 1.0)),
-        ).clamp()
+    def get_output_values(self, output_name: str) -> RGBValues:
+        raw = self.data["outputs"].get(output_name)
+        if not isinstance(raw, dict):
+            return RGBValues()
+        return RGBValues(**{key: raw[key] for key in LIMITS if isinstance(raw.get(key), (int, float))})
 
-    def set_output_values(self, output_key: str, values: RGBValues) -> None:
-        outputs = self.data.setdefault("outputs", {})
-        values = values.clamp()
-        outputs[output_key] = {
-            "red": values.red,
-            "green": values.green,
-            "blue": values.blue,
-            "contrast": values.contrast,
-            "gamma": values.gamma,
-        }
+    def set_output_values(self, output_name: str, values: RGBValues) -> None:
+        self.data["outputs"][output_name] = asdict(values)
         self.save()
