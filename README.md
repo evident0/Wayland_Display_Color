@@ -10,9 +10,9 @@ It is meant for quickly improving poor laptop panels, similar to the Intel and A
 
 1. Install the system packages:
 
-   - Debian/Ubuntu: `sudo apt install git python3 python3-pip python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`
-   - Fedora: `sudo dnf install git python3 python3-pip python3-gobject gtk4 libadwaita`
-   - Arch: `sudo pacman -S git python python-pip python-gobject gtk4 libadwaita`
+   - Debian/Ubuntu: `sudo apt install git python3 python3-pip python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gcc pkg-config python3-dev libwayland-dev wayland-protocols`
+   - Fedora: `sudo dnf install git python3 python3-pip python3-gobject gtk4 libadwaita gcc pkgconf-pkg-config python3-devel wayland-devel wayland-protocols-devel`
+   - Arch: `sudo pacman -S git python python-pip python-gobject gtk4 libadwaita gcc pkgconf wayland wayland-protocols`
 
    KDE also needs `kscreen-doctor`, which Plasma normally includes.
 
